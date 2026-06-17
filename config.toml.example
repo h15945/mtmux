@@ -1,0 +1,44 @@
+# mtmux 配置示例。复制到 ~/.config/mtmux/config.toml 后按需修改。
+# 所有项都可省略,省略=用默认(默认即下面注释里的值)。
+# 解析出错不会崩:坏的项会打 stderr 警告并回退默认。
+
+[keys]
+# keyspec 形如 "mod+key",mod 可叠加:alt(=meta/opt/option) / ctrl / shift
+# key 支持单字符,以及 comma(,) / period(.) / space
+quit       = "alt+q"
+new_tab    = "alt+t"
+close_tab  = "alt+w"
+prev_tab   = "alt+h"
+next_tab   = "alt+l"
+rename_tab = "alt+,"
+clone_shell  = "alt+d"  # 复制当前 tab 为新 shell(实时 cwd);设为 "" 留空=禁用快捷键(只走右键菜单)
+clone_claude = "alt+f"  # 复制当前 tab 的 claude 会话(--continue --fork-session);非 claude → 降级复制 shell;"" 留空=禁用
+switch_mod = "alt"      # 切第 N 个 tab = switch_mod + 数字(默认 alt+1..9)
+
+[general]
+scroll_lines = 3        # 滚轮一格滚几行
+scrollback   = 2000     # 每个 session 回看缓冲行数
+shell        = ""       # 空=用 $SHELL(再回退 /bin/zsh);也可写绝对路径如 "/bin/zsh"
+
+[theme]
+# 颜色取值:命名色 / "idx:N"(0-255) / "#RRGGBB";留空("")或省略=保持现行默认
+# 命名色:black red green yellow blue magenta cyan white grey darkgrey
+#         brightred brightgreen brightblue reset
+# 下面写的就是内置默认值(照抄=不改观感;省略整项亦等价)
+tab_active_fg   = ""        # 留空 → 反显(跟随终端主题)
+tab_active_bg   = ""
+tab_inactive_fg = "darkgrey"
+hint_fg         = "darkgrey"
+menu_fg         = "white"
+menu_bg         = "darkgrey"
+menu_sel_fg     = ""        # 留空 → 反显
+menu_sel_bg     = ""
+
+[claude]
+# claude 启动命令。mtmux「复制 claude 会话」与 mtmux-claude-tree resume 共用这一份。
+# 两条铁律:
+#   ① 写真实命令,不要写 shell alias 名(如不要写 ["c"])——alias 不是可执行文件,拉不起。
+#   ② 一个 token 一个数组元素;不要把整串塞进一个元素(["claude --foo"] 会被当成一个文件名,找不到)。
+# 省略/坏/空 → 回退默认 ["claude"]。把下面替换成你的实际命令即可(示例为某 alias 展开后的样子):
+command = ["claude"]
+# command = ["claude", "--permission-mode", "acceptEdits", "--allowedTools", "Read,Write,Edit,Bash,Git,Npm,Pip"]

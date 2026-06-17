@@ -1,0 +1,368 @@
+#!/usr/bin/env bash
+# mtmux-claude-tree — 树状查看所有 Claude Code session,按 fork 的父/子/孙关系缩进。
+#
+# 数据源:~/.claude/projects/*/**.jsonl(每个 .jsonl = 一个 session,文件名即 sessionId)。
+# 父子关系来自条目里的 forkedFrom.sessionId 或 fork-context-ref.parentSessionId。
+#
+# 用法:
+#   mtmux-claude-tree                  # 按项目分组,树状列出所有 session
+#   mtmux-claude-tree -i               # 交互选择(方向键/鼠标),回车进入 (claude --resume)
+#   mtmux-claude-tree -f               # 只看有 fork 关系的树(过滤掉海量孤立 session)
+#   mtmux-claude-tree -p ma_dev        # 只看 cwd 含 "ma_dev" 的项目
+#   mtmux-claude-tree -c               # 只看当前目录(配 -R 含子目录)
+#   mtmux-claude-tree -r 7             # 只看最近 7 天有活动的树
+#   mtmux-claude-tree -n 10            # 每个项目最多显示 10 棵根树
+#   mtmux-claude-tree --no-color
+#   mtmux-claude-tree -h
+#
+# resume 用的 claude 命令读自 mtmux 共享配置 [claude].command(见下);未配则用 "claude"。
+#
+# 依赖:python3(JSON 解析 + 建树;读 [claude].command 用标准库 tomllib,需 py3.11+)。
+# 脚本本体是 bash,实参透传给内嵌 python。把内嵌 python 写到临时文件再运行,而不是经
+# stdin(heredoc)喂入——否则 python 的 stdin 被脚本占用,sys.stdin 不是 tty,交互/curses 读不到键盘。
+command -v python3 >/dev/null 2>&1 || { echo "需要 python3" >&2; exit 1; }
+_src="$(mktemp -t mtmux-claude-tree.XXXXXX)" || { echo "mktemp 失败" >&2; exit 1; }
+# exec 成功后 python 会自删该文件;exec 失败(如解释器问题)走 EXIT trap 兜底清理,避免泄漏。
+trap 'rm -f "$_src"' EXIT
+cat >"$_src" <<'PYEOF'
+import argparse, json, os, re, sys, datetime
+try:
+    os.unlink(__file__)  # 自删临时脚本(已被 python 读入编译,unlink 安全),避免 exec 后泄漏
+except OSError:
+    pass
+
+ROOT = os.path.expanduser("~/.claude/projects")
+
+ap = argparse.ArgumentParser(prog="mtmux-claude-tree", description="树状查看 Claude session(fork 父子孙关系)")
+ap.add_argument("-p", "--project", help="只看 cwd 含该子串的项目")
+ap.add_argument("-c", "--here", action="store_true", help="只看当前目录的 session(精确匹配;配 -R 含子目录)")
+ap.add_argument("-R", "--recursive", action="store_true", help="与 -c 连用:展开到当前目录的子目录")
+ap.add_argument("-i", "--interactive", action="store_true",
+                help="交互选择(方向键/鼠标),回车或点击进入该 session(claude --resume)")
+ap.add_argument("-f", "--forks-only", action="store_true", help="只看含 fork 的树(根有后代)")
+ap.add_argument("-r", "--recent", type=float, metavar="DAYS", help="只看最近 N 天有活动的树")
+ap.add_argument("-n", "--limit", type=int, metavar="N", help="每个项目最多显示 N 棵根树")
+ap.add_argument("--no-color", action="store_true")
+args = ap.parse_args()
+
+HERE = os.path.normpath(os.getcwd())
+def under_here(g):
+    gp = os.path.normpath(g)
+    if args.recursive:
+        return gp == HERE or gp.startswith(HERE + os.sep)
+    return gp == HERE  # 默认精确匹配当前目录
+
+USE_COLOR = sys.stdout.isatty() and not args.no_color
+def c(code, s):
+    return f"\033[{code}m{s}\033[0m" if USE_COLOR else s
+DIM="2"; BOLD="1"; CYAN="36"; YELLOW="33"; GREEN="32"; MAGENTA="35"
+
+# ── resume 用的 claude 命令:读 mtmux 共享配置 [claude].command ──
+# 路径解析镜像 mtmux config_path:MTMUX_CONFIG > $XDG_CONFIG_HOME/mtmux/config.toml > ~/.config/mtmux/config.toml
+# 读不到 / 文件坏 / 非数组 / 空数组 / 含非字符串元素 → 回退 ["claude"](与 mtmux 默认一致)。
+def claude_command():
+    default = ["claude"]
+    path = os.environ.get("MTMUX_CONFIG")
+    if not path:
+        xdg = os.environ.get("XDG_CONFIG_HOME")
+        if xdg:
+            path = os.path.join(xdg, "mtmux", "config.toml")
+        else:
+            home = os.environ.get("HOME")
+            if not home:
+                return default
+            path = os.path.join(home, ".config", "mtmux", "config.toml")
+    try:
+        import tomllib
+        with open(path, "rb") as f:
+            data = tomllib.load(f)
+    except Exception:
+        return default
+    cmd = data.get("claude")
+    cmd = cmd.get("command") if isinstance(cmd, dict) else None
+    if (isinstance(cmd, list) and cmd
+            and all(isinstance(x, str) and x.strip() for x in cmd)):
+        return cmd
+    return default
+
+if not os.path.isdir(ROOT):
+    print(f"未找到 {ROOT}", file=sys.stderr); sys.exit(1)
+
+files = [os.path.join(dp, f) for dp, _, fs in os.walk(ROOT) for f in fs if f.endswith(".jsonl")]
+
+def first_text(msg):
+    cont = (msg or {}).get("content")
+    if isinstance(cont, str):
+        return cont
+    if isinstance(cont, list):
+        for part in cont:
+            if isinstance(part, dict) and part.get("type") == "text":
+                return part.get("text", "")
+    return ""
+
+def clean(s, n=52):
+    s = re.sub(r"<[^>]+>", " ", s or "")  # 去掉 <command-name>/<system-reminder>/<fork-boilerplate> 等标签
+    s = " ".join(s.split())
+    return (s[: n - 1] + "…") if len(s) > n else s
+
+sessions = {}  # sid -> info
+for fp in files:
+    sid = os.path.basename(fp)[:-6]
+    s = sessions.setdefault(sid, dict(parent=None, cwd=None, ai=None, custom=None,
+                                      prompt=None, msgs=0, last=None, sidechain=False))
+    try:
+        fh = open(fp, errors="ignore")
+    except OSError:
+        continue
+    with fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                d = json.loads(line)
+            except Exception:
+                continue
+            t = d.get("type")
+            ff = d.get("forkedFrom")
+            if isinstance(ff, dict) and ff.get("sessionId") and not s["parent"]:
+                s["parent"] = ff["sessionId"]
+            if t == "fork-context-ref" and d.get("parentSessionId") and not s["parent"]:
+                s["parent"] = d["parentSessionId"]
+            if d.get("isSidechain"):
+                s["sidechain"] = True
+            if t == "ai-title":
+                s["ai"] = d.get("aiTitle")
+            elif t == "custom-title":
+                s["custom"] = d.get("customTitle")
+            if d.get("cwd"):
+                s["cwd"] = d["cwd"]
+            ts = d.get("timestamp")
+            if ts and (s["last"] is None or ts > s["last"]):
+                s["last"] = ts
+            if t in ("user", "assistant") and not d.get("isMeta"):
+                s["msgs"] += 1
+                if t == "user" and not s["prompt"]:
+                    txt = clean(first_text(d.get("message")))
+                    if txt:
+                        s["prompt"] = txt
+
+def title(s):
+    return s["custom"] or s["ai"] or s["prompt"] or "(无标题)"
+
+# 建父子关系
+children = {}
+roots = []
+for sid, s in sessions.items():
+    p = s["parent"]
+    if p and p in sessions:
+        children.setdefault(p, []).append(sid)
+    else:
+        s["orphan_parent"] = p  # 父已删/不存在 → 当根,标注
+        roots.append(sid)
+
+# 子树最近活动 / 子树规模(供过滤、排序)
+def subtree_last(sid, seen):
+    if sid in seen: return ""
+    seen.add(sid)
+    best = sessions[sid]["last"] or ""
+    for k in children.get(sid, []):
+        kb = subtree_last(k, seen)
+        if kb > best: best = kb
+    return best
+
+def subtree_size(sid, seen):
+    if sid in seen: return 0
+    seen.add(sid)
+    return 1 + sum(subtree_size(k, seen) for k in children.get(sid, []))
+
+cutoff = None
+if args.recent is not None:
+    cutoff = (datetime.datetime.now(datetime.timezone.utc)
+              - datetime.timedelta(days=args.recent)).isoformat()
+
+def fmt_time(ts):
+    if not ts: return "?"
+    try:
+        dt = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone()
+        return dt.strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return ts[:16]
+
+def node_label(sid, is_root):
+    s = sessions[sid]
+    sid8 = c(DIM, sid[:8])
+    ttl = c(BOLD, title(s)) if is_root else title(s)
+    meta = []
+    if s["parent"]:
+        meta.append(c(MAGENTA, "fork"))
+    if s["sidechain"]:
+        meta.append(c(YELLOW, "sidechain"))
+    if s.get("orphan_parent"):
+        meta.append(c(YELLOW, "父已删"))
+    tag = ("  " + " ".join(meta)) if meta else ""
+    info = c(DIM, f"{s['msgs']}msg  {fmt_time(s['last'])}")
+    return f"{sid8}  {ttl}  {info}{tag}"
+
+# ── 收集成行列表(供静态打印 与 交互选择 共用)──
+# 每行 dict: colored(带 ANSI)/ plain(纯文本)/ sid(可选行才有)/ cwd
+ANSI = __import__("re").compile(r"\033\[[0-9;]*m")
+OUT = []
+def emit(colored, sid=None, cwd=None):
+    OUT.append(dict(colored=colored, plain=ANSI.sub("", colored), sid=sid, cwd=cwd))
+
+def render(sid, prefix, is_last, seen):
+    if sid in seen:
+        return
+    seen.add(sid)
+    emit(prefix + ("└─ " if is_last else "├─ ") + node_label(sid, False),
+         sid, sessions[sid]["cwd"])
+    kids = sorted(children.get(sid, []), key=lambda k: sessions[k]["last"] or "", reverse=True)
+    nl = prefix + ("   " if is_last else "│  ")
+    for i, k in enumerate(kids):
+        render(k, nl, i == len(kids) - 1, seen)
+
+# 按项目(cwd)分组
+groups = {}
+for sid in roots:
+    groups.setdefault(sessions[sid]["cwd"] or "(未知目录)", []).append(sid)
+
+shown_total = 0
+fork_total = sum(1 for s in sessions.values() if s["parent"])
+def group_recent(g):
+    return max((subtree_last(r, set()) for r in groups[g]), default="")
+ordered_groups = sorted(groups, key=group_recent, reverse=True)
+
+for g in ordered_groups:
+    if args.project and args.project not in g:
+        continue
+    if args.here and not under_here(g):
+        continue
+    rs = groups[g]
+    if args.forks_only:
+        rs = [r for r in rs if subtree_size(r, set()) > 1]
+    if cutoff is not None:
+        rs = [r for r in rs if subtree_last(r, set()) >= cutoff]
+    if not rs:
+        continue
+    rs.sort(key=lambda r: subtree_last(r, set()), reverse=True)
+    if args.limit:
+        rs = rs[: args.limit]
+    emit("")  # 组间空行
+    emit(c(CYAN, f"▌ {g}") + c(DIM, f"   ({len(rs)} 棵)"))
+    for r in rs:
+        emit("  ● " + node_label(r, True), r, sessions[r]["cwd"])
+        seen = {r}
+        kids = sorted(children.get(r, []), key=lambda k: sessions[k]["last"] or "", reverse=True)
+        for i, k in enumerate(kids):
+            render(k, "    ", i == len(kids) - 1, seen)
+        shown_total += subtree_size(r, set())
+
+summary = f"共 {len(sessions)} 个 session,其中 {fork_total} 个为 fork。显示 {shown_total} 个。"
+selectable = [r for r in OUT if r["sid"]]
+
+# ── 交互选择:方向键/鼠标选,回车/点击进入(claude --resume)──
+def interactive_pick():
+    import curses
+    if not selectable:
+        print(c(DIM, "无可选 session(试试去掉过滤)")); return
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        print("交互模式需在真终端运行", file=sys.stderr); sys.exit(1)
+    sel_rows = [i for i, r in enumerate(OUT) if r["sid"]]   # OUT 下标(可选)
+    pos_of = {ri: k for k, ri in enumerate(sel_rows)}       # OUT 下标 -> 第几个可选
+    chosen = {}
+
+    def run(stdscr):
+        curses.curs_set(0)
+        curses.mousemask(curses.ALL_MOUSE_EVENTS | curses.REPORT_MOUSE_POSITION)
+        stdscr.keypad(True)
+        cur = 0   # 第几个可选
+        top = 0   # 视口起始 OUT 下标
+        while True:
+            h, w = stdscr.getmaxyx()
+            view = max(1, h - 1)
+            sr = sel_rows[cur]
+            if sr < top:
+                top = sr
+            if sr >= top + view:
+                top = sr - view + 1
+            stdscr.erase()
+            for y, ri in enumerate(range(top, min(top + view, len(OUT)))):
+                row = OUT[ri]
+                attr = curses.A_REVERSE if (row["sid"] and ri == sr) else curses.A_NORMAL
+                try:
+                    stdscr.addstr(y, 0, row["plain"][: w - 1], attr)
+                except curses.error:
+                    pass
+            hint = " ↑↓/jk 选择  Enter/点击 进入  q 退出 "
+            try:
+                stdscr.addstr(h - 1, 0, hint[: w - 1], curses.A_DIM | curses.A_REVERSE)
+            except curses.error:
+                pass
+            stdscr.refresh()
+            ch = stdscr.getch()
+            if ch in (ord("q"), 27):
+                return
+            elif ch in (curses.KEY_DOWN, ord("j")):
+                cur = min(cur + 1, len(sel_rows) - 1)
+            elif ch in (curses.KEY_UP, ord("k")):
+                cur = max(cur - 1, 0)
+            elif ch == curses.KEY_NPAGE:
+                cur = min(cur + view, len(sel_rows) - 1)
+            elif ch == curses.KEY_PPAGE:
+                cur = max(cur - view, 0)
+            elif ch == ord("g"):
+                cur = 0
+            elif ch == ord("G"):
+                cur = len(sel_rows) - 1
+            elif ch in (curses.KEY_ENTER, 10, 13):
+                row = OUT[sel_rows[cur]]
+                chosen.update(sid=row["sid"], cwd=row["cwd"])
+                return
+            elif ch == curses.KEY_MOUSE:
+                try:
+                    _, mx, my, _, bstate = curses.getmouse()
+                except curses.error:
+                    continue
+                if bstate & getattr(curses, "BUTTON4_PRESSED", 0):     # 滚轮上
+                    cur = max(cur - 1, 0)
+                elif bstate & getattr(curses, "BUTTON5_PRESSED", 0):   # 滚轮下
+                    cur = min(cur + 1, len(sel_rows) - 1)
+                elif my < view:
+                    ri = top + my
+                    if 0 <= ri < len(OUT) and OUT[ri]["sid"]:
+                        cur = pos_of[ri]
+                        if bstate & (curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED |
+                                     getattr(curses, "BUTTON1_RELEASED", 0)):
+                            row = OUT[ri]
+                            chosen.update(sid=row["sid"], cwd=row["cwd"])
+                            return
+
+    curses.wrapper(run)
+    if chosen.get("sid"):
+        sid, cwd = chosen["sid"], chosen.get("cwd")
+        if cwd:
+            try:
+                os.chdir(cwd)  # 直接尝试,避免 isdir→chdir 的 TOCTOU;失败则在当前目录 resume
+            except OSError as e:
+                print(f"无法切到 {cwd}({e}),在当前目录 resume", file=sys.stderr)
+        cmd = claude_command()
+        try:
+            os.execvp(cmd[0], cmd + ["--resume", sid])
+        except OSError as e:
+            print(f"无法启动 {' '.join(cmd)} --resume {sid}: {e}", file=sys.stderr)
+            sys.exit(1)
+
+if args.interactive:
+    interactive_pick()
+else:
+    for r in OUT:
+        print(r["colored"])
+    print()
+    print(c(DIM, summary))
+    if not selectable:
+        hint = "(无匹配项;试试去掉 -f/-r/-p/-c 过滤"
+        hint += f",或当前目录 {HERE} 下没有 session)" if args.here else ")"
+        print(c(DIM, hint))
+PYEOF
+exec python3 "$_src" "$@"
