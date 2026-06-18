@@ -1,10 +1,12 @@
 # mtmux
 
+**简体中文** | [English](README_EN.md)
+
 Claude 专用的多 session 管理器:以多 tab 的方式管理 session,并附带一个 Claude 会话树(session tree)工具。
 
 ![使用演示](docs/demo.gif)
 
-## 快速开始(直接使用,无需 Rust)
+## 快速开始
 
 下载对应架构的**预编译发行包**,解压后跑包内 `install.sh` 即可——全程不需要 cargo/rust。
 
