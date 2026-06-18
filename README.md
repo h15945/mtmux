@@ -5,6 +5,8 @@
 
 随附 **`mtmux-claude-tree`**:树状查看所有 Claude Code 会话并一键跳转;以及"复制 claude 会话"——把**被点 tab 的当前会话**精确分支到新 tab(经 `/status` 探测会话 id + 自动 `/branch`),方便并行推进同一对话的不同分支。
 
+![使用演示](docs/demo.gif)
+
 ## 快速开始(直接使用,无需 Rust)
 
 下载对应架构的**预编译发行包**,解压后跑包内 `install.sh` 即可——全程不需要 cargo/rust。
