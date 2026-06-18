@@ -5,25 +5,35 @@
 
 随附 **`mtmux-claude-tree`**:树状查看所有 Claude Code 会话并一键跳转;以及"复制 claude 会话"——把**被点 tab 的当前会话**精确分支到新 tab(经 `/status` 探测会话 id + 自动 `/branch`),方便并行推进同一对话的不同分支。
 
-## 前置要求
+## 快速开始(直接使用,无需 Rust)
+
+下载对应架构的**预编译发行包**,解压后跑包内 `install.sh` 即可——全程不需要 cargo/rust。
+
+### 前置要求
 
 - **macOS**(进程探测用 `ps`/`lsof`,为 macOS 编写)。
 - **真终端**:Ghostty / Terminal.app / iTerm2 等;不能在非 tty 环境跑。
 - 终端需把 **Option 当 Meta**(否则 Alt 快捷键无效):Ghostty 设 `macos-option-as-alt = true`;Terminal.app 勾「将 Option 用作 Meta 键」。
-- **Rust / cargo**:编译 mtmux 用。
-- **python3 ≥ 3.11**:`mtmux-claude-tree` 用(读配置依赖标准库 `tomllib`)。
-- 可选 **claude**(Claude Code CLI):用到"复制 claude 会话"和 `mtmux-claude-tree` 跳转时需要。
+- **python3 ≥ 3.11**(可选):仅 `mtmux-claude-tree` 需要(读配置依赖标准库 `tomllib`)。
+- **claude**(Claude Code CLI,可选):用到"复制 claude 会话"和 `mtmux-claude-tree` 跳转时需要。
 
-## 安装
+### 安装
+
+按 CPU 架构选包(`uname -m` 查看:`arm64` → Apple Silicon,`x86_64` → Intel):
+
+- `mtmux-<版本>-darwin-arm64.zip`(Apple Silicon)
+- `mtmux-<版本>-darwin-x86_64.zip`(Intel)
 
 ```bash
-cd path/to/mtmux
-./install.sh                              # 装 mtmux + mtmux-claude-tree 到 ~/.local/bin
+unzip mtmux-<版本>-darwin-<架构>.zip
+cd mtmux-<版本>-darwin-<架构>
+./install.sh                              # 装到 ~/.local/bin
 INSTALL_DIR=/usr/local/bin ./install.sh   # 自定义安装目录
 ```
 
-`install.sh` 会编译 mtmux,把 `mtmux` 二进制与 `mtmux-claude-tree` 脚本装到同一目录,并在
-`~/.config/mtmux/config.toml` 不存在时拷一份默认配置(不覆盖已有)。确保安装目录在 `PATH` 中。
+包内 `install.sh` 只做拷贝(不编译):把 `mtmux` 二进制与 `mtmux-claude-tree` 装到同一目录,去掉
+macOS 下载隔离属性(避免 Gatekeeper 拦截),并在 `~/.config/mtmux/config.toml` 不存在时拷一份默认配置
+(不覆盖已有)。确保安装目录在 `PATH` 中。
 
 ## 启动
 
@@ -103,6 +113,29 @@ mtmux-claude-tree -h        # 全部参数
 ```
 
 跳转用的 claude 命令同样读 `[claude].command`(读不到则用 `claude`)。
+
+## 从源码构建 / 开发
+
+开发或自行编译需要额外装 **Rust / cargo**(使用者无需)。
+
+```bash
+git clone <repo> && cd mtmux
+./install.sh                              # cargo build --release + 装到 ~/.local/bin
+INSTALL_DIR=/usr/local/bin ./install.sh   # 自定义安装目录
+```
+
+仓库根的 `install.sh` 会先 `cargo build --release` 再安装——与发行包内那份「纯拷贝」的 `install.sh` 不是同一个。
+
+### 打发行包
+
+`./publish.sh` 按架构分别(交叉)编译并打 zip,产物落 `dist/`:
+
+- `dist/mtmux-<版本>-darwin-arm64.zip`(Apple Silicon)
+- `dist/mtmux-<版本>-darwin-x86_64.zip`(Intel)
+
+每个 zip 内含对应架构的 `mtmux` 二进制 / `mtmux-claude-tree` / `config.toml.example` / `README.md` / 纯拷贝版 `install.sh`。
+在任一 Mac 上都能出两份(脚本自动 `rustup target add`;某架构装不上或编不过会跳过并告警,不影响其它架构出包)。
+使用者拿到 zip 后解压 → `cd` 进目录 → `./install.sh`,全程不需要 cargo。
 
 ## 配置
 
