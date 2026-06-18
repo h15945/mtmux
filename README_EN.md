@@ -41,7 +41,8 @@ MTMUX_CWD=/path mtmux  # start in a given directory
 
 ## Mouse
 
-Mouse interaction is supported directly.
+- Click a tab to switch, click `+` to create, right-click a tab for the menu, scroll to scroll back; mouse events are also forwarded to the current session (e.g. claude's mouse features).
+- **Copying text**: while mouse reporting is on, **hold Shift and drag** to select/copy; or press **`Alt+m`** to turn mouse reporting off (status bar shows `[MOUSE OFF]`) and drag to select directly, then press `Alt+m` again to restore.
 
 ## Shortcuts
 
@@ -59,6 +60,7 @@ Shortcuts can be customized in the config file — see the [Config](#config) sec
 | `Alt+,` | Rename current session (type → Enter to confirm / Esc to cancel) |
 | `Alt+d` | **Clone shell**: open a new shell in the current tab's live directory |
 | `Alt+f` | **Fork claude session**: branch a new session off the current claude session and open it in a new tab |
+| `Alt+m` | **Mouse toggle**: turn mouse reporting off so you can copy text with the terminal's native selection (status bar shows `[MOUSE OFF]`); press again to restore |
 | Other keys | Forwarded to the current session (including `Ctrl+q` — it is not a quit key) |
 
 
@@ -110,7 +112,7 @@ Each zip contains the architecture-specific `mtmux` binary / `mtmux-claude-tree`
 The config file lives at `~/.config/mtmux/config.toml` (respects `$XDG_CONFIG_HOME`; `MTMUX_CONFIG` overrides the path).
 **Every key is optional — omitting it uses the default, and parse errors don't crash** (a bad value warns and falls back to the default). See `config.toml.example` for the full template. Options:
 
-- **Shortcuts** `[keys]`: quit / new_tab / close_tab / prev_tab / next_tab / rename_tab / clone_shell / clone_claude,
+- **Shortcuts** `[keys]`: quit / new_tab / close_tab / prev_tab / next_tab / rename_tab / clone_shell / clone_claude / toggle_mouse,
   each a `"mod+key"` value (mod = alt/ctrl/shift, stackable; key = a single char / comma / period / space);
   `switch_mod` sets the modifier for switching tabs (default alt → `alt+1..9`). Set clone_shell/clone_claude to an empty string `""` to disable that shortcut (right-click menu only).
 - **`[general]`**: `scroll_lines` (lines per scroll step), `scrollback` (scrollback buffer lines), `shell` (default shell).

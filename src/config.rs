@@ -36,6 +36,8 @@ pub struct Keybinds {
     /// 复制当前 tab 的 claude 会话(--continue --fork-session);非 claude → 降级为复制 shell。
     /// None = 配置留空禁用(只走右键菜单)
     pub clone_claude: Option<KeySpec>,
+    /// 切换 mtmux 鼠标上报开关:关掉后终端接管鼠标→原生选区可持久(用于复制文本),再按切回。
+    pub toggle_mouse: KeySpec,
     /// 切第 N 个 tab = switch_mod + 数字
     pub switch_mod: KeyModifiers,
 }
@@ -55,6 +57,7 @@ impl Default for Keybinds {
             rename_tab: alt(','),
             clone_shell: Some(alt('d')),
             clone_claude: Some(alt('f')),
+            toggle_mouse: alt('m'),
             switch_mod: KeyModifiers::ALT,
         }
     }
@@ -157,6 +160,7 @@ fn from_value(value: Option<toml::Value>, warns: &mut Vec<String>) -> Config {
         rename_tab: key_field(keys, "rename_tab", d.rename_tab, warns),
         clone_shell: key_field_opt(keys, "clone_shell", d.clone_shell, warns),
         clone_claude: key_field_opt(keys, "clone_claude", d.clone_claude, warns),
+        toggle_mouse: key_field(keys, "toggle_mouse", d.toggle_mouse, warns),
         switch_mod: match get_str(keys, "switch_mod", "keys", warns) {
             None => d.switch_mod,
             Some(s) => parse_mods(&s).unwrap_or_else(|e| {
@@ -208,7 +212,7 @@ fn known_segments() -> [(&'static str, &'static [&'static str]); 4] {
             "keys",
             &[
                 "quit", "new_tab", "close_tab", "prev_tab", "next_tab", "rename_tab",
-                "clone_shell", "clone_claude", "switch_mod",
+                "clone_shell", "clone_claude", "toggle_mouse", "switch_mod",
             ],
         ),
         ("general", &["scroll_lines", "scrollback", "shell"]),
@@ -560,6 +564,27 @@ mod tests {
         let mut w = Vec::new();
         let c = from_value(Some("[general]\nshell = \"zsh\"\n".parse().unwrap()), &mut w);
         assert_eq!(c.claude_command, vec!["claude".to_string()]);
+    }
+
+    #[test]
+    fn toggle_mouse_default_and_remap() {
+        // 默认 alt+m
+        assert_eq!(
+            Config::default().keys.toggle_mouse,
+            KeySpec { mods: KeyModifiers::ALT, code: KeyCode::Char('m') }
+        );
+        // 可 remap
+        let mut w = Vec::new();
+        let c = from_value(Some("[keys]\ntoggle_mouse = \"ctrl+b\"\n".parse().unwrap()), &mut w);
+        assert_eq!(
+            c.keys.toggle_mouse,
+            KeySpec { mods: KeyModifiers::CONTROL, code: KeyCode::Char('b') }
+        );
+        // 非法值 → 回退默认 + warning(不可禁用:key_field 而非 key_field_opt)
+        let mut w2 = Vec::new();
+        let c2 = from_value(Some("[keys]\ntoggle_mouse = \"bogus+z\"\n".parse().unwrap()), &mut w2);
+        assert_eq!(c2.keys.toggle_mouse.code, KeyCode::Char('m'));
+        assert!(w2.iter().any(|m| m.contains("toggle_mouse")));
     }
 
     #[test]

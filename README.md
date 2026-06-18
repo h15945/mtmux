@@ -41,7 +41,8 @@ MTMUX_CWD=/path mtmux  # 指定起始目录
 
 ## 鼠标
 
-支持鼠标直接操作。
+- 点 tab 切换、点 `+` 新建、右键 tab 出菜单、滚轮回看;鼠标也会转发给当前 session(如 claude 的鼠标操作)。
+- **复制文本**:鼠标上报开着时**按住 Shift 拖选**即可复制;或按 **`Alt+m`** 关闭鼠标上报(底栏显 `[MOUSE OFF]`)后直接拖选,用完再按 `Alt+m` 恢复。
 
 ## 快捷键
 
@@ -59,6 +60,7 @@ MTMUX_CWD=/path mtmux  # 指定起始目录
 | `Alt+,` | 重命名当前 session(打字 → Enter 确认 / Esc 取消) |
 | `Alt+d` | **复制 shell**:在当前 tab 的实时目录新开 shell |
 | `Alt+f` | **复制 claude 会话(分支)**:基于当前 claude 会话分支出新 session,并开一个新 tab |
+| `Alt+m` | **鼠标开关**:关掉鼠标上报以便用终端原生选区复制文本(底栏显 `[MOUSE OFF]`);再按恢复 |
 | 其它键 | 转发给当前 session(含 `Ctrl+q`——它不是退出键) |
 
 
@@ -112,7 +114,7 @@ INSTALL_DIR=/usr/local/bin ./install.sh   # 自定义安装目录
 配置文件 `~/.config/mtmux/config.toml`(遵循 `$XDG_CONFIG_HOME`;`MTMUX_CONFIG` 可覆盖路径)。
 **所有项可省略,省略=默认;解析出错不崩**(坏项打警告并回退默认)。完整模板见 `config.toml.example`。可配:
 
-- **快捷键** `[keys]`:quit / new_tab / close_tab / prev_tab / next_tab / rename_tab / clone_shell / clone_claude,
+- **快捷键** `[keys]`:quit / new_tab / close_tab / prev_tab / next_tab / rename_tab / clone_shell / clone_claude / toggle_mouse,
   值为 `"mod+key"`(mod = alt/ctrl/shift 可叠加;key = 单字符 / comma / period / space);
   `switch_mod` 决定切 tab 的修饰键(默认 alt → `alt+1..9`)。clone_shell/clone_claude 设为空串 `""` = 禁用该快捷键(只走右键菜单)。
 - **`[general]`**:`scroll_lines`(滚轮一格几行)、`scrollback`(回看缓冲行数)、`shell`(默认 shell)。

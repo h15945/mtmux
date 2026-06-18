@@ -14,8 +14,8 @@ use anyhow::Result;
 use crossterm::{
     cursor,
     event::{
-        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, MouseButton,
-        MouseEventKind,
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+        MouseButton, MouseEventKind,
     },
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
@@ -225,6 +225,7 @@ fn main() -> Result<()> {
     let mut last_scrolled = false;
     let mut last_overlay = false;
     let mut pending_full = false; // resize 事件后强制下一帧全量重绘(含等大小 resize/重绘请求)
+    let mut mouse_capture = true; // 鼠标上报开关;关掉=终端接管鼠标,原生选区可持久(Alt+m 切换)
 
     loop {
         // ── 先排空所有 session,让随后的输入处理读到最新的 parser 状态 ──
@@ -301,7 +302,12 @@ fn main() -> Result<()> {
                                 buf.pop();
                                 mgr.rename_active(buf.clone());
                             }
-                            KeyCode::Char(c) => {
+                            // 只接受无 Alt/Ctrl 的字符(Shift 大写 OK);带 Alt/Ctrl 的(如 Alt+m)不写进名字
+                            KeyCode::Char(c)
+                                if !k
+                                    .modifiers
+                                    .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
+                            {
                                 buf.push(c);
                                 mgr.rename_active(buf.clone());
                             }
@@ -343,6 +349,16 @@ fn main() -> Result<()> {
                                     let _ = mgr.clone_session(a);
                                 }
                             }
+                            Action::ToggleMouse => {
+                                // 关掉鼠标上报 → 终端接管鼠标,原生选区可持久(复制文本);再按切回
+                                mouse_capture = !mouse_capture;
+                                if mouse_capture {
+                                    let _ = execute!(out, EnableMouseCapture);
+                                } else {
+                                    let _ = execute!(out, DisableMouseCapture);
+                                }
+                                pending_full = true; // 强制重画以更新 tab 栏 [MOUSE OFF] 指示
+                            }
                             Action::Forward(bytes) => {
                                 if !bytes.is_empty() {
                                     if let Some(s) = mgr.active_mut() {
@@ -356,8 +372,15 @@ fn main() -> Result<()> {
                     }
                     dirty = true;
                 }
-                Event::Mouse(me) if confirm.is_none() && notice.is_none() => {
-                    // (确认/提示浮层打开时忽略鼠标,由键盘决定)
+                Event::Mouse(me)
+                    if mouse_capture
+                        && confirm.is_none()
+                        && notice.is_none()
+                        && matches!(mode, Mode::Normal) =>
+                {
+                    // mouse_capture 关时彻底忽略鼠标事件(硬保证"mouse off=应用看不到鼠标",
+                    // 即便 disable 生效前有残留事件入队也不处理);确认/提示浮层打开时也忽略,由键盘决定;
+                    // 重命名编辑态(Mode::Rename)也忽略鼠标——否则点别的 tab 会切走 active、改错 tab(改名易错)
                     // tab 栏实际行 = 与 render 一致的 bar_row(极小终端会被夹住)
                     let bar_row = child_rows.min(cur_term_rows.saturating_sub(1));
                     if menu.is_some() {
@@ -504,6 +527,7 @@ fn main() -> Result<()> {
             // 强制全量:切 tab / 滚动态变 / 浮层(菜单·确认·提示)此帧开着或上帧开着(关闭后需修残影)。
             // 这些场景下差量会留残影或错位,必须整屏重画;代价是这几帧会抹掉选区(用户此时一般不在选)。
             let overlay_now = menu_view.is_some() || modal_view.is_some();
+            let renaming = matches!(mode, Mode::Rename(_, _)); // 重命名编辑态 → tab 栏高亮反馈
             if let Some(s) = mgr.active_ref() {
                 let scrolled = s.scrollback != 0;
                 let show_cursor = !scrolled;
@@ -525,6 +549,8 @@ fn main() -> Result<()> {
                     menu_view,
                     modal_view,
                     &cfg.theme,
+                    !mouse_capture,
+                    renaming,
                     force_full,
                 )?;
                 tab_ranges = tr;
@@ -544,6 +570,11 @@ fn main() -> Result<()> {
             // 否则确认后可能注入 /status 到错误 tab(分支错会话)
             menu = None;
             confirm = None;
+            // 重命名中若有 session 被回收,active 可能漂移 → 退出 rename(不再 rename_active,
+            // 否则后续 Enter/Esc 会把名字写到漂移后的错误 tab);已输入的部分名保留为现状
+            if matches!(mode, Mode::Rename(_, _)) {
+                mode = Mode::Normal;
+            }
         }
         if mgr.sessions.is_empty() {
             break;

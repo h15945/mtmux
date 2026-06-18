@@ -13,6 +13,7 @@ next_tab   = "alt+l"
 rename_tab = "alt+,"
 clone_shell  = "alt+d"  # 复制当前 tab 为新 shell(实时 cwd);设为 "" 留空=禁用快捷键(只走右键菜单)
 clone_claude = "alt+f"  # 复制 claude 会话:确认框→注入 /status 取精确会话→新 tab resume→自动 /branch 分叉;非 claude→降级复制 shell;"" 留空=禁用
+toggle_mouse = "alt+m"  # 切换鼠标上报开关:关掉后终端接管鼠标→可用原生选区复制文本(不被应用清除),tab 栏显 [MOUSE OFF];再按切回(此键不可禁用)
 switch_mod = "alt"      # 切第 N 个 tab = switch_mod + 数字(默认 alt+1..9)
 
 [general]

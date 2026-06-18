@@ -229,12 +229,20 @@ fn emit_cell<W: Write>(out: &mut W, row: u16, col: u16, cell: Option<&vt100::Cel
     Ok(())
 }
 
-/// 渲染器:持有上一帧的内容网格快照,实现帧间差量重绘(保留终端原生选区)。
+/// 渲染器:持有上一帧的整帧状态,实现**帧间差量**——内容/ tab 栏/光标都没变时这一帧**一个字节都不发**。
+/// 关键:终端会在应用往屏幕写入时清掉用户的原生选区(Shift 选择),所以"没变化就不写"才能保住选区。
 #[derive(Default)]
 pub struct Renderer {
     prev: Vec<CellSnap>, // 内容区(rows 0..bar_row)每个 cell 上一帧的快照
     cols: u16,
-    rows: u16, // 内容区行数(= bar_row)
+    rows: u16,                  // 内容区行数(= bar_row)
+    tab_titles: Vec<String>,    // 上一帧 tab 栏的标题(变了才重画 tab 栏)
+    tab_active: usize,          // 上一帧 active 索引
+    tab_scrolled: bool,         // 上一帧滚动态
+    tab_mouse_off: bool,        // 上一帧鼠标上报开关态(影响 [MOUSE OFF] 指示)
+    tab_renaming: bool,         // 上一帧是否处于重命名编辑态(影响编辑高亮)
+    bar_hit: BarHit,            // 缓存的 tab 命中区(跳过 tab 重画时原样返回)
+    prev_cursor: Option<(u16, u16)>, // 上一帧光标位置(None=隐藏);变了才动光标
 }
 
 impl Renderer {
@@ -256,14 +264,14 @@ impl Renderer {
         menu: Option<(u16, usize, &[String])>, // 右键菜单:(锚点列, 选中项, 动态项标签)
         modal: Option<&[String]>,              // 居中模态浮层(确认/错误);键盘驱动,无命中区
         theme: &Theme,
+        mouse_off: bool, // 鼠标上报已关(tab 栏显 [MOUSE OFF])
+        renaming: bool,  // 正在重命名当前 tab(编辑态高亮 + 光标)
         force_full: bool,
     ) -> Result<BarHit> {
         // tab 栏所在行:正常 = child_rows;真实终端过矮时夹住,不越界
         let bar_row = child_rows.min(term_rows.saturating_sub(1));
 
-        queue!(out, cursor::Hide)?;
-
-        // ── 内容区(rows 0..bar_row)差量重绘:尺寸变/强制时全量,否则只重写变化的 cell ──
+        // ── 内容区差量 → 先写进 scratch,不直接落 out(便于"没变化就整帧不发")──
         let content_rows = bar_row;
         let needed = content_rows as usize * cols as usize;
         let do_full =
@@ -273,6 +281,7 @@ impl Renderer {
             self.cols = cols;
             self.rows = content_rows;
         }
+        let mut body: Vec<u8> = Vec::new();
         for row in 0..content_rows {
             let base = row as usize * cols as usize;
             let mut col = 0u16;
@@ -283,40 +292,76 @@ impl Renderer {
                 let is_cont = matches!(snap, CellSnap::Cont);
                 // 宽字符后半永不单独重画(被前半字形覆盖);其余 cell 变化才重画
                 if !is_cont && (do_full || self.prev[idx] != snap) {
-                    emit_cell(out, row, col, cell)?;
+                    emit_cell(&mut body, row, col, cell)?;
                 }
                 self.prev[idx] = snap;
                 col += 1;
             }
         }
 
-        // ── 底部 tab 栏(每帧全画;在 parser 内容区之外的 bar_row,不影响内容区选区)──
-        let (ranges, plus) = draw_tabbar(out, cols, bar_row, titles, active, scrolled, theme)?;
+        // ── tab 栏:仅在标题/active/滚动态变化时重画(避免每帧写屏抹掉选区)──
+        let tab_changed = do_full
+            || self.tab_titles.as_slice() != titles
+            || self.tab_active != active
+            || self.tab_scrolled != scrolled
+            || self.tab_mouse_off != mouse_off
+            || self.tab_renaming != renaming;
+        let mut bar: Vec<u8> = Vec::new();
+        if tab_changed {
+            self.bar_hit = draw_tabbar(
+                &mut bar, cols, bar_row, titles, active, scrolled, mouse_off, renaming, theme,
+            )?;
+            self.tab_titles = titles.to_vec();
+            self.tab_active = active;
+            self.tab_scrolled = scrolled;
+            self.tab_mouse_off = mouse_off;
+            self.tab_renaming = renaming;
+        }
 
-        // ── 右键菜单浮层(在 tab 栏上方弹出)──
+        // ── 浮层(菜单/模态);出现时 main 必置 force_full → 必走 emit 分支 ──
+        let mut overlay: Vec<u8> = Vec::new();
         if let Some((anchor, sel, items)) = menu {
-            draw_menu(out, bar_row, anchor, cols, sel, theme, items)?;
+            draw_menu(&mut overlay, bar_row, anchor, cols, sel, theme, items)?;
         }
-
-        // ── 居中模态浮层(确认/错误,盖在最上层)──
         if let Some(lines) = modal {
-            draw_modal(out, cols, term_rows, lines, theme)?;
+            draw_modal(&mut overlay, cols, term_rows, lines, theme)?;
         }
 
-        // ── 光标(行、列都必须在绘制区域内;菜单/模态打开时不显示光标)──
-        if show_cursor && menu.is_none() && modal.is_none() {
+        // ── 光标目标(行列须在绘制区内;菜单/模态打开时隐藏)──
+        let cur = if show_cursor && menu.is_none() && modal.is_none() {
             let (crow, ccol) = screen.cursor_position();
             if crow < bar_row && ccol < cols {
-                queue!(out, cursor::MoveTo(ccol, crow), cursor::Show)?;
+                Some((ccol, crow))
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        let cursor_changed = cur != self.prev_cursor;
+
+        // ── 啥都没变 → 一个字节都不发(保住终端原生选区);命中区返回缓存 ──
+        if body.is_empty() && bar.is_empty() && overlay.is_empty() && !cursor_changed {
+            return Ok(self.bar_hit.clone());
         }
-        queue!(out, ResetColor)?;
+
+        // ── 确实要画:隐藏光标 → 内容 → tab 栏 → 浮层 → 光标 → flush ──
+        queue!(out, cursor::Hide)?;
+        out.write_all(&body)?;
+        out.write_all(&bar)?;
+        out.write_all(&overlay)?;
+        if let Some((ccol, crow)) = cur {
+            queue!(out, cursor::MoveTo(ccol, crow), cursor::Show)?;
+        }
+        self.prev_cursor = cur;
+        queue!(out, SetAttribute(Attribute::Reset), ResetColor)?; // 收尾清属性+颜色,防末个 cell 的 bold/reverse 泄漏出帧
         out.flush()?;
-        Ok((ranges, plus))
+        Ok(self.bar_hit.clone())
     }
 }
 
 /// 返回 (各 tab 列区间, `+` 新建按钮列区间)。`+` 放不下(剩余 <3 列)时为 None。
+#[allow(clippy::too_many_arguments)]
 fn draw_tabbar<W: Write>(
     out: &mut W,
     cols: u16,
@@ -324,6 +369,8 @@ fn draw_tabbar<W: Write>(
     titles: &[String],
     active: usize,
     scrolled: bool,
+    mouse_off: bool,
+    renaming: bool,
     theme: &Theme,
 ) -> Result<BarHit> {
     queue!(
@@ -339,7 +386,13 @@ fn draw_tabbar<W: Write>(
         if col >= cols {
             break;
         }
-        let label = format!(" {}:{} ", i + 1, title);
+        // 重命名编辑态:被编辑的(active)tab 末尾加光标块 ▏ 作可视反馈
+        let editing = renaming && i == active;
+        let label = if editing {
+            format!(" {}:{}▏ ", i + 1, title)
+        } else {
+            format!(" {}:{} ", i + 1, title)
+        };
         // 按显示宽度截断到剩余列(中文/全宽占 2 列;不切半个全宽字符),既防溢出换行,
         // 又保证点击命中区间与屏幕实际显示列一致
         let (vis, w) = truncate_to_width(&label, cols - col);
@@ -347,7 +400,10 @@ fn draw_tabbar<W: Write>(
             break;
         }
         let start = col;
-        if i == active {
+        if editing {
+            // 编辑态高亮:黄底黑字,醒目区别于普通 active 的反显,明确"正在改名"
+            set_style(out, Some(Color::Black), Some(Color::DarkYellow), false)?;
+        } else if i == active {
             set_style(out, theme.tab_active_fg, theme.tab_active_bg, true)?;
         } else {
             set_style(out, theme.tab_inactive_fg, None, false)?;
@@ -370,15 +426,18 @@ fn draw_tabbar<W: Write>(
         None
     };
 
-    // 右侧提示 + 空格填充(按显示宽度算)
-    let hint = if scrolled {
-        " [SCROLL] Alt+1-9 switch  Alt+t new  Alt+w close  Alt+q quit "
-    } else {
-        " Alt+1-9 switch  Alt+t new  Alt+w close  Alt+q quit "
-    };
+    // 右侧提示:[MOUSE OFF]/[SCROLL] 状态标签 + 快捷键提示
+    let mut tags = String::new();
+    if mouse_off {
+        tags.push_str("[MOUSE OFF] ");
+    }
+    if scrolled {
+        tags.push_str("[SCROLL] ");
+    }
+    let hint = format!(" {tags}Alt+1-9 switch  Alt+t new  Alt+w close  Alt+q quit ");
     if col < cols {
         let remaining = (cols - col) as usize;
-        let hint_w = UnicodeWidthStr::width(hint);
+        let hint_w = UnicodeWidthStr::width(hint.as_str());
         let text: String = if hint_w <= remaining {
             format!("{}{}", " ".repeat(remaining - hint_w), hint)
         } else {
@@ -401,7 +460,7 @@ mod tests {
         let mut buf: Vec<u8> = Vec::new();
         let titles = vec!["a".to_string()];
         let (ranges, plus) =
-            draw_tabbar(&mut buf, 80, 0, &titles, 0, false, &Theme::default()).unwrap();
+            draw_tabbar(&mut buf, 80, 0, &titles, 0, false, false, false, &Theme::default()).unwrap();
         // " 1:a " = 5 列 → tab 区间 (0,4);+ 紧接其后,占 (5,7)
         assert_eq!(ranges, vec![(0, 4)]);
         let plus = plus.expect("宽终端应有 + 按钮");
@@ -414,7 +473,7 @@ mod tests {
         let mut buf: Vec<u8> = Vec::new();
         let titles = vec!["a".to_string()]; // " 1:a " 占满 5 列,cols=6 仅剩 1 列 (<3)
         let (_ranges, plus) =
-            draw_tabbar(&mut buf, 6, 0, &titles, 0, false, &Theme::default()).unwrap();
+            draw_tabbar(&mut buf, 6, 0, &titles, 0, false, false, false, &Theme::default()).unwrap();
         assert_eq!(plus, None);
     }
 }

@@ -16,6 +16,8 @@ pub enum Action {
     CloneShell,
     /// 复制当前 tab 的 claude 会话(非 claude 时调用方降级为复制 shell)
     CloneClaude,
+    /// 切换鼠标上报开关(关掉后终端原生选区可持久,用于复制)
+    ToggleMouse,
     Forward(Vec<u8>),
 }
 
@@ -46,6 +48,9 @@ pub fn classify(k: KeyEvent, app_cursor: bool, kb: &Keybinds) -> Action {
     }
     if kb.clone_claude.is_some_and(|s| spec_match(k, s)) {
         return Action::CloneClaude;
+    }
+    if spec_match(k, kb.toggle_mouse) {
+        return Action::ToggleMouse;
     }
     // 切第 N 个 tab:switch_mod + 数字
     if m == kb.switch_mod {
