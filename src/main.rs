@@ -219,6 +219,12 @@ fn main() -> Result<()> {
     let mut dirty = true;
     let mut tab_ranges: Vec<(u16, u16)> = Vec::new();
     let mut plus_range: Option<(u16, u16)> = None; // tab 栏 `+` 新建按钮的列区间
+    let mut renderer = render::Renderer::default(); // 帧间差量渲染(保留终端原生选区)
+    // 强制全量重绘的判定依据:这些变了/浮层涉及内容区时,差量不可靠,需整屏重画
+    let mut last_active = usize::MAX;
+    let mut last_scrolled = false;
+    let mut last_overlay = false;
+    let mut pending_full = false; // resize 事件后强制下一帧全量重绘(含等大小 resize/重绘请求)
 
     loop {
         // ── 先排空所有 session,让随后的输入处理读到最新的 parser 状态 ──
@@ -460,6 +466,7 @@ fn main() -> Result<()> {
                     child_rows = r.saturating_sub(1).max(2);
                     mgr.resize(child_rows, cur_cols);
                     dirty = true;
+                    pending_full = true; // resize/重绘后整屏重画(等大小也兜底,避免差量留空白)
                 }
                 _ => {}
             }
@@ -494,10 +501,18 @@ fn main() -> Result<()> {
                 None
             };
             let modal_view = modal_lines.as_deref();
+            // 强制全量:切 tab / 滚动态变 / 浮层(菜单·确认·提示)此帧开着或上帧开着(关闭后需修残影)。
+            // 这些场景下差量会留残影或错位,必须整屏重画;代价是这几帧会抹掉选区(用户此时一般不在选)。
+            let overlay_now = menu_view.is_some() || modal_view.is_some();
             if let Some(s) = mgr.active_ref() {
                 let scrolled = s.scrollback != 0;
                 let show_cursor = !scrolled;
-                let (tr, pr) = render::draw(
+                let force_full = pending_full
+                    || active != last_active
+                    || scrolled != last_scrolled
+                    || overlay_now
+                    || last_overlay;
+                let (tr, pr) = renderer.draw(
                     &mut out,
                     s.parser.screen(),
                     cur_cols,
@@ -510,9 +525,14 @@ fn main() -> Result<()> {
                     menu_view,
                     modal_view,
                     &cfg.theme,
+                    force_full,
                 )?;
                 tab_ranges = tr;
                 plus_range = pr;
+                last_active = active;
+                last_scrolled = scrolled;
+                last_overlay = overlay_now;
+                pending_full = false;
             }
             dirty = false;
         }

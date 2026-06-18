@@ -134,92 +134,186 @@ fn draw_modal<W: Write>(
     Ok(())
 }
 
-/// 画一帧。返回 tab 栏每个 tab 的列区间 [(start,end)],供鼠标点击命中。
-/// `term_rows` = 真实终端行数,用于在极小终端时不向屏幕外绘制。
-#[allow(clippy::too_many_arguments)]
-pub fn draw<W: Write>(
-    out: &mut W,
-    screen: &vt100::Screen,
-    cols: u16,
-    child_rows: u16,
-    term_rows: u16,
-    titles: &[String],
-    active: usize,
-    show_cursor: bool,
-    scrolled: bool,
-    menu: Option<(u16, usize, &[String])>, // 右键菜单:(锚点列, 选中项, 动态项标签)
-    modal: Option<&[String]>,              // 居中模态浮层(确认/错误);键盘驱动,无命中区
-    theme: &Theme,
-) -> Result<BarHit> {
-    // tab 栏所在行:正常 = child_rows;真实终端过矮时夹住,不越界
-    let bar_row = child_rows.min(term_rows.saturating_sub(1));
+/// 内容区单元格快照,用于**帧间差量**:只重写和上一帧不同的 cell,不动没变的格子。
+/// 这样高频刷新的 TUI(claude 计时器/spinner)重绘时,不会把终端原生选区(Shift 选择)整片抹掉。
+#[derive(Clone, PartialEq)]
+enum CellSnap {
+    Cont,  // 宽字符的后半(由前半的字形覆盖,不单独重画)
+    Blank, // 网格空洞(screen.cell == None)
+    Glyph {
+        text: String,
+        fg: u32,
+        bg: u32,
+        attrs: u8, // bit0 bold / bit1 dim / bit2 italic / bit3 underline / bit4 inverse
+    },
+}
 
-    queue!(out, cursor::Hide)?;
+/// vt100 颜色编码成可比较的 u32(高字节 = 类型 tag),供帧间快照比对。
+fn enc_color(c: vt100::Color) -> u32 {
+    match c {
+        vt100::Color::Default => 0,
+        vt100::Color::Idx(i) => 0x0100_0000 | i as u32,
+        vt100::Color::Rgb(r, g, b) => {
+            0x0200_0000 | ((r as u32) << 16) | ((g as u32) << 8) | b as u32
+        }
+    }
+}
 
-    // ── 子区域网格(只画到 bar_row 之上)──
-    for row in 0..bar_row {
-        queue!(out, cursor::MoveTo(0, row), SetAttribute(Attribute::Reset))?;
-        let mut col = 0u16;
-        while col < cols {
-            if let Some(cell) = screen.cell(row, col) {
-                if cell.is_wide_continuation() {
-                    col += 1;
-                    continue;
-                }
-                queue!(
-                    out,
-                    SetAttribute(Attribute::Reset),
-                    SetForegroundColor(conv(cell.fgcolor())),
-                    SetBackgroundColor(conv(cell.bgcolor()))
-                )?;
-                if cell.bold() {
-                    queue!(out, SetAttribute(Attribute::Bold))?;
-                }
-                if cell.italic() {
-                    queue!(out, SetAttribute(Attribute::Italic))?;
-                }
-                if cell.underline() {
-                    queue!(out, SetAttribute(Attribute::Underlined))?;
-                }
-                if cell.inverse() {
-                    queue!(out, SetAttribute(Attribute::Reverse))?;
-                }
-                let contents = cell.contents();
-                if contents.is_empty() {
-                    queue!(out, Print(" "))?;
-                } else {
-                    queue!(out, Print(contents))?;
-                }
-            } else {
-                queue!(out, SetAttribute(Attribute::Reset), Print(" "))?;
+fn snap_of(cell: Option<&vt100::Cell>) -> CellSnap {
+    match cell {
+        None => CellSnap::Blank,
+        Some(c) if c.is_wide_continuation() => CellSnap::Cont,
+        Some(c) => {
+            let mut attrs = 0u8;
+            if c.bold() {
+                attrs |= 1;
             }
-            col += 1;
+            if c.dim() {
+                attrs |= 2;
+            }
+            if c.italic() {
+                attrs |= 4;
+            }
+            if c.underline() {
+                attrs |= 8;
+            }
+            if c.inverse() {
+                attrs |= 16;
+            }
+            CellSnap::Glyph {
+                text: c.contents().to_string(),
+                fg: enc_color(c.fgcolor()),
+                bg: enc_color(c.bgcolor()),
+                attrs,
+            }
         }
     }
+}
 
-    // ── 底部 tab 栏 ──
-    let (ranges, plus) = draw_tabbar(out, cols, bar_row, titles, active, scrolled, theme)?;
-
-    // ── 右键菜单浮层(在 tab 栏上方弹出)──
-    if let Some((anchor, sel, items)) = menu {
-        draw_menu(out, bar_row, anchor, cols, sel, theme, items)?;
-    }
-
-    // ── 居中模态浮层(确认/错误,盖在最上层)──
-    if let Some(lines) = modal {
-        draw_modal(out, cols, term_rows, lines, theme)?;
-    }
-
-    // ── 光标(行、列都必须在绘制区域内;菜单/模态打开时不显示光标)──
-    if show_cursor && menu.is_none() && modal.is_none() {
-        let (crow, ccol) = screen.cursor_position();
-        if crow < bar_row && ccol < cols {
-            queue!(out, cursor::MoveTo(ccol, crow), cursor::Show)?;
+/// 在 (col,row) 处重画一个 cell(完整 SGR + 内容)。差量重画的 cell 互不相邻,故每个都独立 Reset+定位。
+fn emit_cell<W: Write>(out: &mut W, row: u16, col: u16, cell: Option<&vt100::Cell>) -> Result<()> {
+    queue!(out, cursor::MoveTo(col, row), SetAttribute(Attribute::Reset))?;
+    match cell {
+        Some(c) => {
+            queue!(
+                out,
+                SetForegroundColor(conv(c.fgcolor())),
+                SetBackgroundColor(conv(c.bgcolor()))
+            )?;
+            if c.bold() {
+                queue!(out, SetAttribute(Attribute::Bold))?;
+            }
+            if c.dim() {
+                queue!(out, SetAttribute(Attribute::Dim))?; // 灰色占位/ghost 文本(claude 用 SGR 2 faint)
+            }
+            if c.italic() {
+                queue!(out, SetAttribute(Attribute::Italic))?;
+            }
+            if c.underline() {
+                queue!(out, SetAttribute(Attribute::Underlined))?;
+            }
+            if c.inverse() {
+                queue!(out, SetAttribute(Attribute::Reverse))?;
+            }
+            let contents = c.contents();
+            if contents.is_empty() {
+                queue!(out, Print(" "))?;
+            } else {
+                queue!(out, Print(contents))?;
+            }
+        }
+        None => {
+            queue!(out, Print(" "))?;
         }
     }
-    queue!(out, ResetColor)?;
-    out.flush()?;
-    Ok((ranges, plus))
+    Ok(())
+}
+
+/// 渲染器:持有上一帧的内容网格快照,实现帧间差量重绘(保留终端原生选区)。
+#[derive(Default)]
+pub struct Renderer {
+    prev: Vec<CellSnap>, // 内容区(rows 0..bar_row)每个 cell 上一帧的快照
+    cols: u16,
+    rows: u16, // 内容区行数(= bar_row)
+}
+
+impl Renderer {
+    /// 画一帧。返回 tab 栏每个 tab 的列区间 [(start,end)],供鼠标点击命中。
+    /// `force_full` = 这帧强制全量重绘(切 tab / 滚动状态变 / 浮层开或刚关 时,差量不可靠,见 main)。
+    /// `term_rows` = 真实终端行数,用于在极小终端时不向屏幕外绘制。
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw<W: Write>(
+        &mut self,
+        out: &mut W,
+        screen: &vt100::Screen,
+        cols: u16,
+        child_rows: u16,
+        term_rows: u16,
+        titles: &[String],
+        active: usize,
+        show_cursor: bool,
+        scrolled: bool,
+        menu: Option<(u16, usize, &[String])>, // 右键菜单:(锚点列, 选中项, 动态项标签)
+        modal: Option<&[String]>,              // 居中模态浮层(确认/错误);键盘驱动,无命中区
+        theme: &Theme,
+        force_full: bool,
+    ) -> Result<BarHit> {
+        // tab 栏所在行:正常 = child_rows;真实终端过矮时夹住,不越界
+        let bar_row = child_rows.min(term_rows.saturating_sub(1));
+
+        queue!(out, cursor::Hide)?;
+
+        // ── 内容区(rows 0..bar_row)差量重绘:尺寸变/强制时全量,否则只重写变化的 cell ──
+        let content_rows = bar_row;
+        let needed = content_rows as usize * cols as usize;
+        let do_full =
+            force_full || self.cols != cols || self.rows != content_rows || self.prev.len() != needed;
+        if do_full {
+            self.prev = vec![CellSnap::Blank; needed];
+            self.cols = cols;
+            self.rows = content_rows;
+        }
+        for row in 0..content_rows {
+            let base = row as usize * cols as usize;
+            let mut col = 0u16;
+            while col < cols {
+                let idx = base + col as usize;
+                let cell = screen.cell(row, col);
+                let snap = snap_of(cell);
+                let is_cont = matches!(snap, CellSnap::Cont);
+                // 宽字符后半永不单独重画(被前半字形覆盖);其余 cell 变化才重画
+                if !is_cont && (do_full || self.prev[idx] != snap) {
+                    emit_cell(out, row, col, cell)?;
+                }
+                self.prev[idx] = snap;
+                col += 1;
+            }
+        }
+
+        // ── 底部 tab 栏(每帧全画;在 parser 内容区之外的 bar_row,不影响内容区选区)──
+        let (ranges, plus) = draw_tabbar(out, cols, bar_row, titles, active, scrolled, theme)?;
+
+        // ── 右键菜单浮层(在 tab 栏上方弹出)──
+        if let Some((anchor, sel, items)) = menu {
+            draw_menu(out, bar_row, anchor, cols, sel, theme, items)?;
+        }
+
+        // ── 居中模态浮层(确认/错误,盖在最上层)──
+        if let Some(lines) = modal {
+            draw_modal(out, cols, term_rows, lines, theme)?;
+        }
+
+        // ── 光标(行、列都必须在绘制区域内;菜单/模态打开时不显示光标)──
+        if show_cursor && menu.is_none() && modal.is_none() {
+            let (crow, ccol) = screen.cursor_position();
+            if crow < bar_row && ccol < cols {
+                queue!(out, cursor::MoveTo(ccol, crow), cursor::Show)?;
+            }
+        }
+        queue!(out, ResetColor)?;
+        out.flush()?;
+        Ok((ranges, plus))
+    }
 }
 
 /// 返回 (各 tab 列区间, `+` 新建按钮列区间)。`+` 放不下(剩余 <3 列)时为 None。
