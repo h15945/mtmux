@@ -3,7 +3,7 @@
 极简命令行多路复用器:**多 session + 底部 tab 栏**,配合 Ghostty(或任意带 tab 的终端)顶部原生 tab 凑成**二级 tab**——
 顶部切项目、底部切会话。单进程、不 detach(终端 tab 开着即存活)。
 
-随附 **`mtmux-claude-tree`**:树状查看所有 Claude Code 会话并一键跳转;以及"复制 claude 会话"——把当前 claude 对话**原生分叉**到新 tab,方便并行推进同一对话的不同分支。
+随附 **`mtmux-claude-tree`**:树状查看所有 Claude Code 会话并一键跳转;以及"复制 claude 会话"——把**被点 tab 的当前会话**精确分支到新 tab(经 `/status` 探测会话 id + 自动 `/branch`),方便并行推进同一对话的不同分支。
 
 ## 前置要求
 
@@ -44,7 +44,7 @@ MTMUX_CWD=/path mtmux  # 指定起始目录
 | `Alt+h` / `Alt+l` | 上一个 / 下一个 session |
 | `Alt+,` | 重命名当前 session(打字 → Enter 确认 / Esc 取消) |
 | `Alt+d` | **复制 shell**:在当前 tab 的实时目录新开 shell |
-| `Alt+f` | **复制 claude 会话**:当前 tab 在跑 claude → 分叉到新 tab;**非 claude → 降级为复制 shell** |
+| `Alt+f` | **复制 claude 会话(分支)**:跑 claude → 确认框 → 注入 `/status` 取精确会话 → 新 tab resume 它 → 自动 `/branch` 分叉;**非 claude → 降级复制 shell** |
 | 其它键 | 转发给当前 session(含 `Ctrl+q`——它不是退出键) |
 
 > 全局 Alt 键(`q/t/w/h/l/,/d/f/数字`)会被 mtmux 拦截,内层 app 收不到。
@@ -66,18 +66,29 @@ MTMUX_CWD=/path mtmux  # 指定起始目录
 > mtmux 只在**底部 tab 栏**那一行拦截鼠标(切换/菜单);**会话区内**的鼠标默认交给当前 app
 > 或用于自身滚动。想用终端原生选区复制文本时按住 **Shift** 再拖。
 
-## 复制 claude 会话
+## 复制 claude 会话(分支)
 
-按 `Alt+f`(或右键菜单)时,mtmux 检测该 tab 是否在跑 claude:
+目的:从**被点 tab 的当前会话**精确分支出一个**子会话**(在 mtmux-claude-tree 里显示为父→子),用来并行推进同一对话的不同走向。
 
-- 在 → 新 tab 跑 `<claude 命令> --continue --fork-session`:`--continue` 接续该目录最近活跃的会话
-  (会自动跟随你在 claude 内对**同目录**会话的 `/resume` 切换),`--fork-session` 复刻成新会话 id,**原会话不动**。
-- 不在 → 降级为复制 shell。
+按 `Alt+f`(或右键菜单"复制 claude 会话")时,若该 tab 在跑 claude:
+
+1. **先弹确认框**(不直接动会话):说明"将向该会话发送 `/status` 探测 session id —— 会清掉未发送草稿、面板会闪一下"。
+   若该 tab **正在执行**,确认框会多一行 `⚠ claude 正在执行` 提示。`Y`/`Enter` 确认,`N`/`Esc` 取消。
+2. 确认后:mtmux 向该 tab 注入 `/status` 读出它**当前**的 session id(精确、跟随你在 claude 内的 `/resume` 切换),
+   再新开一个 tab 跑 `<claude 命令> --resume <id>`。
+3. **新 tab 的 claude 加载完后,mtmux 自动注入 `/branch`** → claude 写入父子链接、分叉出子会话并切过去(原 tab 不动)。**全自动,无需你手动操作。**
+4. 若读不到 id(/status 解析超时)→ 弹错误提示并取消,**不会创建错 tab**。
+
+非 claude tab 的 `Alt+f` → 直接复制 shell。
+
+> **为什么这样设计(都已实测)**:claude 不对外暴露"每进程当前会话",`--continue`(按目录最近)会在同目录多 tab 时认错、
+> `--fork-session` 只做无链接平铺拷贝。唯一精确的途径是**问被点 tab 自己的 `/status`** —— 它给当前 id、跟随 `/resume`、按 tab 隔离,
+> 所以**同目录开多个 claude tab 也不会认错**。父子分支由 claude 的 `/branch` 创建(mtmux 在新 tab 加载完后自动注入)。
+
+> 代价:① 探测需向源会话注入 `/status`(已用确认框把关 + 注入前发 `Esc` 清输入,最坏只丢未发草稿、绝不误发消息);
+> ② 整个过程**短暂卡顿**(探测 ≤2.5s + 等新 tab 加载 ≤4s,多数 1-3s),期间界面冻结属正常。
 
 claude 启动命令读自配置 `[claude].command`,与 `mtmux-claude-tree` 跳转共用同一份。
-
-> **注意**:同一目录同时开两个 claude tab 时,`--continue` 按目录取最近会话,可能分叉成另一个 tab 的会话
-> (claude 不对外暴露"每进程当前会话",外部工具无法区分)。不同目录则各自独立、准确。
 
 ## mtmux-claude-tree(查看 / 跳转会话)
 

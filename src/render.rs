@@ -98,6 +98,42 @@ fn draw_menu<W: Write>(
     Ok(())
 }
 
+/// 居中模态浮层:把若干行画成一个带背景的框(确认/错误用)。键盘驱动,无需返回命中区。
+fn draw_modal<W: Write>(
+    out: &mut W,
+    cols: u16,
+    term_rows: u16,
+    lines: &[String],
+    theme: &Theme,
+) -> Result<()> {
+    if lines.is_empty() {
+        return Ok(());
+    }
+    // 框宽 = 最长行显示宽 + 左右各 1 空格,clamp 到终端宽
+    let content = lines
+        .iter()
+        .map(|l| UnicodeWidthStr::width(l.as_str()) as u16)
+        .max()
+        .unwrap_or(0);
+    let w = (content + 2).max(1).min(cols.max(1));
+    let h = lines.len() as u16;
+    let top = term_rows.saturating_sub(h) / 2;
+    let col = cols.saturating_sub(w) / 2;
+    for (i, line) in lines.iter().enumerate() {
+        let row = top + i as u16;
+        if row >= term_rows {
+            break;
+        }
+        let (vis, vw) = truncate_to_width(&format!(" {line}"), w);
+        let pad = " ".repeat((w - vw) as usize);
+        queue!(out, cursor::MoveTo(col, row))?;
+        set_style(out, theme.menu_fg, theme.menu_bg, false)?;
+        queue!(out, Print(format!("{vis}{pad}")))?;
+        reset_style(out)?;
+    }
+    Ok(())
+}
+
 /// 画一帧。返回 tab 栏每个 tab 的列区间 [(start,end)],供鼠标点击命中。
 /// `term_rows` = 真实终端行数,用于在极小终端时不向屏幕外绘制。
 #[allow(clippy::too_many_arguments)]
@@ -112,6 +148,7 @@ pub fn draw<W: Write>(
     show_cursor: bool,
     scrolled: bool,
     menu: Option<(u16, usize, &[String])>, // 右键菜单:(锚点列, 选中项, 动态项标签)
+    modal: Option<&[String]>,              // 居中模态浮层(确认/错误);键盘驱动,无命中区
     theme: &Theme,
 ) -> Result<BarHit> {
     // tab 栏所在行:正常 = child_rows;真实终端过矮时夹住,不越界
@@ -168,8 +205,13 @@ pub fn draw<W: Write>(
         draw_menu(out, bar_row, anchor, cols, sel, theme, items)?;
     }
 
-    // ── 光标(行、列都必须在绘制区域内;菜单打开时不显示光标)──
-    if show_cursor && menu.is_none() {
+    // ── 居中模态浮层(确认/错误,盖在最上层)──
+    if let Some(lines) = modal {
+        draw_modal(out, cols, term_rows, lines, theme)?;
+    }
+
+    // ── 光标(行、列都必须在绘制区域内;菜单/模态打开时不显示光标)──
+    if show_cursor && menu.is_none() && modal.is_none() {
         let (crow, ccol) = screen.cursor_position();
         if crow < bar_row && ccol < cols {
             queue!(out, cursor::MoveTo(ccol, crow), cursor::Show)?;

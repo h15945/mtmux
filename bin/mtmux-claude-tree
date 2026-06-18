@@ -261,11 +261,27 @@ for g in ordered_groups:
 summary = f"共 {len(sessions)} 个 session,其中 {fork_total} 个为 fork。显示 {shown_total} 个。"
 selectable = [r for r in OUT if r["sid"]]
 
+# 无匹配时给出诚实提示:区分"本目录/项目其实有 session,只是被 -f/-r 过滤掉了"与"真的没有"。
+def empty_hint():
+    matched = [g for g in groups
+               if (not args.project or args.project in g) and (not args.here or under_here(g))]
+    n = sum(len(groups[g]) for g in matched)
+    scope = "本目录" if args.here else (f"项目 '{args.project}'" if args.project else "")
+    if n > 0:
+        filt = []
+        if args.forks_only:
+            filt.append("-f(仅含 fork 的树)")
+        if args.recent is not None:
+            filt.append(f"-r {args.recent}(仅最近 N 天)")
+        why = " / ".join(filt) if filt else "当前过滤"
+        return f"{scope or '全部'}有 {n} 棵 session 树,但被 {why} 过滤掉了;去掉这些过滤再试。"
+    return f"{scope or '当前条件'}下没有 session。"
+
 # ── 交互选择:方向键/鼠标选,回车/点击进入(claude --resume)──
 def interactive_pick():
     import curses
     if not selectable:
-        print(c(DIM, "无可选 session(试试去掉过滤)")); return
+        print(c(DIM, empty_hint())); return
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         print("交互模式需在真终端运行", file=sys.stderr); sys.exit(1)
     sel_rows = [i for i, r in enumerate(OUT) if r["sid"]]   # OUT 下标(可选)
@@ -361,8 +377,6 @@ else:
     print()
     print(c(DIM, summary))
     if not selectable:
-        hint = "(无匹配项;试试去掉 -f/-r/-p/-c 过滤"
-        hint += f",或当前目录 {HERE} 下没有 session)" if args.here else ")"
-        print(c(DIM, hint))
+        print(c(DIM, empty_hint()))
 PYEOF
 exec python3 "$_src" "$@"

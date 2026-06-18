@@ -1,12 +1,19 @@
 // 一个 session = 一个 PTY + 一个 vt100 引擎 + 一个读线程。
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
+use std::time::Instant;
 
 use anyhow::Result;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 
+/// 进程内单调自增的 session 标识源。索引会因增删/回收漂移,id 不会 —— 非阻塞分支流程靠 id 锁定目标 tab。
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
 pub struct Session {
+    /// 稳定标识(spawn 时分配,终生不变);分支状态机用它而非索引定位 tab,避免被 reap/关 tab 漂移误伤。
+    pub id: u64,
     pub title: String,
     pub parser: vt100::Parser,
     /// 当前回看偏移(0 = 贴底,实时)
@@ -18,6 +25,8 @@ pub struct Session {
     child: Box<dyn Child + Send + Sync>,
     rx: Receiver<Vec<u8>>,
     alive: bool,
+    /// 最近一次收到 PTY 输出的时刻(用于"是否正在执行"的忙态判断)
+    last_output: Instant,
 }
 
 impl Session {
@@ -68,6 +77,7 @@ impl Session {
         });
 
         Ok(Session {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             title: title.into(),
             parser: vt100::Parser::new(rows, cols, scrollback),
             scrollback: 0,
@@ -77,6 +87,7 @@ impl Session {
             child,
             rx,
             alive: true,
+            last_output: Instant::now(),
         })
     }
 
@@ -87,6 +98,7 @@ impl Session {
             match self.rx.try_recv() {
                 Ok(data) => {
                     self.parser.process(&data);
+                    self.last_output = Instant::now();
                     got = true;
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
@@ -102,14 +114,14 @@ impl Session {
     pub fn write_input(&mut self, bytes: &[u8]) {
         if self.scrollback != 0 {
             self.scrollback = 0;
-            self.parser.set_scrollback(0); // 有输入 -> 回到底部
+            self.parser.screen_mut().set_scrollback(0); // 有输入 -> 回到底部
         }
         let _ = self.writer.write_all(bytes);
         let _ = self.writer.flush();
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) {
-        self.parser.set_size(rows, cols);
+        self.parser.screen_mut().set_size(rows, cols);
         let _ = self.master.resize(PtySize {
             rows,
             cols,
@@ -120,13 +132,13 @@ impl Session {
 
     pub fn scroll_up(&mut self, n: usize) {
         let cur = self.parser.screen().scrollback();
-        self.parser.set_scrollback(cur.saturating_add(n)); // vt100 内部再 clamp 到上限
+        self.parser.screen_mut().set_scrollback(cur.saturating_add(n)); // vt100 内部再 clamp 到上限
         self.scrollback = self.parser.screen().scrollback();
     }
 
     pub fn scroll_down(&mut self, n: usize) {
         let cur = self.parser.screen().scrollback();
-        self.parser.set_scrollback(cur.saturating_sub(n));
+        self.parser.screen_mut().set_scrollback(cur.saturating_sub(n));
         self.scrollback = self.parser.screen().scrollback();
     }
 
@@ -157,5 +169,15 @@ impl Session {
     /// 子进程 PID(供 detect 探测进程树 / 取实时 cwd)。
     pub fn pid(&self) -> Option<u32> {
         self.child.process_id()
+    }
+
+    /// 距上次收到 PTY 输出多久(忙态判断:很短=正在产出)。
+    pub fn idle_for(&self) -> std::time::Duration {
+        self.last_output.elapsed()
+    }
+
+    /// 当前屏幕纯文本(供注入 /status 后解析 Session ID)。
+    pub fn screen_text(&self) -> String {
+        self.parser.screen().contents()
     }
 }
