@@ -6,8 +6,13 @@ use anyhow::Result;
 use crate::detect;
 use crate::session::Session;
 
-/// 构造 resume 启动命令:`claude_command + ["--resume", <id>]`(精确分支:resume 指定会话,用户随后 /branch)。
-fn resume_invocation(claude_command: &[String], session_id: &str) -> (String, Vec<String>) {
+/// 构造 resume 启动命令:`claude_command + ["--resume", <id>] (+ ["--model", <model>])`。
+/// 传 model 时附加 `--model`,让 fork 继承源会话的当前模型(含 1M 变体 `[1m]`,否则会退回账号默认非 1M)。
+fn resume_invocation(
+    claude_command: &[String],
+    session_id: &str,
+    model: Option<&str>,
+) -> (String, Vec<String>) {
     let prog = claude_command
         .first()
         .cloned()
@@ -15,6 +20,17 @@ fn resume_invocation(claude_command: &[String], session_id: &str) -> (String, Ve
     let mut args: Vec<String> = claude_command.iter().skip(1).cloned().collect();
     args.push("--resume".to_string());
     args.push(session_id.to_string());
+    // 仅当用户配置命令里没有显式 --model 时才自动继承(否则会出现重复 --model;显式配置优先)。
+    // 同时认 `--model=x` 连写形式,避免漏判后追加出第二个 --model。
+    if let Some(m) = model {
+        let has_model = claude_command
+            .iter()
+            .any(|a| a == "--model" || a.starts_with("--model="));
+        if !has_model {
+            args.push("--model".to_string());
+            args.push(m.to_string());
+        }
+    }
     (prog, args)
 }
 
@@ -66,51 +82,49 @@ fn find_uuid(s: &str) -> Option<String> {
     None
 }
 
-/// 从 /status 面板解析 "Session name:" 行的值;无该行或值为空 → None。控制字符滤掉。
-fn parse_session_name(screen_text: &str) -> Option<String> {
-    for line in screen_text.lines() {
-        if let Some(pos) = line.find("Session name") {
-            let rest = &line[pos + "Session name".len()..];
+/// 从 /status 面板解析 "Model:" 行的模型标识(供 fork 继承源模型)。
+/// 取冒号后的值、去掉括号补充说明(如 `opus (claude-opus-4-8)` → `opus`)、滤控制字符;
+/// 空 / 占位(以 / 开头)→ None(调用方据此不加 --model,退回默认)。
+fn parse_model(screen_text: &str) -> Option<String> {
+    // 倒序扫:/status 面板在屏幕底部,先命中面板那一行(而非上面残留对话里偶发的 "Model:" 文本)。
+    // 要求严格 "Model:" 前缀,排除 "Model has changed: …" 之类误命中(否则会拼出非法 --model 让 fork 起不来)。
+    for line in screen_text.lines().rev() {
+        if let Some(rest) = line.trim().strip_prefix("Model:") {
             let v: String = rest
-                .trim_start_matches(|c: char| c == ':' || c.is_whitespace())
-                .trim_end()
+                .split('(') // 去掉 "opus (claude-opus-4-8)" 的括号补充
+                .next()
+                .unwrap_or("")
+                .trim()
                 .chars()
                 .filter(|c| !c.is_control())
                 .collect();
-            return if v.is_empty() { None } else { Some(v) };
+            return if v.is_empty() || v.starts_with('/') {
+                None
+            } else {
+                Some(v)
+            };
         }
     }
     None
-}
-
-/// 解析出的会话名能否作分支基名:排除占位 "/rename to add a name"(以 / 开头)与 /branch 自动名(含 <command-message>)。
-fn is_usable_name(n: &str) -> bool {
-    !n.is_empty() && !n.starts_with('/') && !n.contains("<command-message>")
-}
-
-/// 分支新名的基名:优先源 claude 会话名(/status 解析),否则回退源 tab 标题;截断到 40 字符防链式分支无限变长。
-fn branch_base(screen_text: &str, fallback_title: &str) -> String {
-    let base = parse_session_name(screen_text)
-        .filter(|n| is_usable_name(n))
-        .unwrap_or_else(|| fallback_title.to_string());
-    base.chars().take(40).collect()
 }
 
 /// 复制 claude 会话的**非阻塞**状态机:每个主循环 tick 推进一小步(无 sleep),UI 全程不冻结。
 /// 用 session **稳定 id**(非索引)锁定目标 tab —— 流程跨越多帧,期间 reap/关 tab 会移动索引,
 /// 靠 id 每步重解析索引;目标 tab 消失即安全中止,绝不注入到错误 tab(分支错会话)。
 pub enum BranchFlow {
-    /// 阶段1:向源 tab 注入 Esc+`/status`,轮询读屏解析其**当前** session id 与会话名(算出分支基名)。
+    /// 阶段1:向源 tab 注入 Esc+`/status`,轮询读屏解析其**当前** session id 与**当前模型**(供 fork 继承)。
+    /// `name` = 用户在弹窗里定的新名(透传到 spawn 标题与 `/branch <name>`)。
     Probe {
         src_id: u64,
+        name: String,
         baseline: Vec<String>, // 注入前已有的 id,只认新出现的
         esc_sent: bool,
         status_sent: bool,
         act_at: Instant,   // 下次允许动作的时刻(分散注入/轮询的节流)
         deadline: Instant, // 解析超时(status 发出后才设)
     },
-    /// 阶段2:已 spawn `claude --resume <id>` 新 tab,轮询补发 `/status` 直到面板出现=就绪。
-    /// `name` = 已算好的新名(`{base}-fork-{seq}-{rand}`,tab 标题已设此值,稍后作 `/branch <name>` 的初始名)。
+    /// 阶段2:已 spawn `claude --resume <id> [--model …]` 新 tab,轮询补发 `/status` 直到面板出现=就绪。
+    /// `name` = 用户定的新名(tab 标题已设此值,稍后作 `/branch <name>` 的初始名)。
     WaitReady {
         new_id: u64,
         name: String,
@@ -220,34 +234,35 @@ impl Manager {
         Ok(())
     }
 
-    /// 新开一个 tab,`claude --resume <session_id>` 接续指定会话;返回 (新 tab 索引, 新名)。
-    /// 实时 cwd(distrust_root:claude 进程 cwd=/ 时回退启动 cwd)。
-    /// 新名 = `{base_name}-fork-{新tab序号}-{随机数}`(序号 = 它在 tab 栏的 1-based 位置);
-    /// 同时用作 tab 标题与稍后给 claude 会话 /rename 的名字(两处一致)。
+    /// 新开一个 tab,`claude --resume <session_id> [--model <model>]` 接续指定会话;返回新 tab 索引。
+    /// 实时 cwd(distrust_root:claude 进程 cwd=/ 时回退启动 cwd)。`title` = 新 tab 标题(= 用户定的名)。
+    /// `model` = 源会话当前模型(从 /status 解析),让 fork 继承(含 1M),None 则不指定退回默认。
     pub fn spawn_claude_resume(
         &mut self,
         idx: usize,
         session_id: &str,
-        base_name: &str,
-    ) -> Result<(usize, String)> {
+        model: Option<&str>,
+        title: &str,
+    ) -> Result<usize> {
         let Some(cwd) = self.live_cwd(idx, true) else {
-            return Ok((usize::MAX, String::new())); // 源 tab 不存在,无新 tab
+            return Ok(usize::MAX); // 源 tab 不存在,无新 tab
         };
-        let seq = self.sessions.len() + 1; // 即将 push 到末尾 → 新 tab 的 1-based 序号
-        let full_name = format!("{}-fork-{}-{}", base_name, seq, rand_suffix());
-        let (prog, args) = resume_invocation(&self.claude_command, session_id);
-        let s = Session::spawn(
-            full_name.as_str(),
-            &prog,
-            &args,
-            &cwd,
-            self.rows,
-            self.cols,
-            self.scrollback,
-        )?;
+        let (prog, args) = resume_invocation(&self.claude_command, session_id, model);
+        let s = Session::spawn(title, &prog, &args, &cwd, self.rows, self.cols, self.scrollback)?;
         self.sessions.push(s);
         self.active = self.sessions.len() - 1;
-        Ok((self.active, full_name))
+        Ok(self.active)
+    }
+
+    /// "复制 claude 会话"弹窗的预填默认名:`{源 tab 标题}-fork-{新tab序号}-{随机数}`(序号=新 tab 1-based 位置)。
+    pub fn default_branch_name(&self, tab: usize) -> String {
+        let base = self
+            .sessions
+            .get(tab)
+            .map(|s| s.title.clone())
+            .unwrap_or_default();
+        let seq = self.sessions.len() + 1;
+        format!("{}-fork-{}-{}", base, seq, rand_suffix())
     }
 
     /// session 稳定 id → 当前索引(找不到 = 已关闭/回收)。分支状态机每步用它定位目标 tab。
@@ -257,7 +272,8 @@ impl Manager {
 
     /// 开启"复制 claude 会话"流程:claude tab → 返回初始 `Probe` 状态(主循环逐帧 step_branch 推进);
     /// 非 claude(复验失败)→ 降级复制 shell 并返回 None。**不阻塞**:只抓 baseline + 起始状态。
-    pub fn begin_branch(&mut self, tab: usize) -> Option<BranchFlow> {
+    /// `name` = 用户在弹窗里定的新名(透传到 spawn 标题与 `/branch <name>`)。
+    pub fn begin_branch(&mut self, tab: usize, name: String) -> Option<BranchFlow> {
         if !self.is_claude_tab(tab) {
             let _ = self.clone_session(tab); // 复验:已不是 claude → 降级复制 shell
             return None;
@@ -266,10 +282,11 @@ impl Manager {
         s.drain(); // 先排空,baseline 才反映当前已到的全部输出(否则旧 "Session ID" 滞留会被误当新 id)
         let src_id = s.id;
         let baseline = session_ids(&s.screen_text());
-        crate::dbg::log(&format!("branch: begin src_id={src_id} baseline={baseline:?}"));
+        crate::dbg::log(&format!("branch: begin src_id={src_id} name={name:?} baseline={baseline:?}"));
         let now = Instant::now();
         Some(BranchFlow::Probe {
             src_id,
+            name,
             baseline,
             esc_sent: false,
             status_sent: false,
@@ -285,6 +302,7 @@ impl Manager {
         match flow {
             BranchFlow::Probe {
                 src_id,
+                name,
                 baseline,
                 esc_sent,
                 status_sent,
@@ -325,15 +343,16 @@ impl Manager {
                         .find(|id| !baseline.contains(id))
                     {
                         self.sessions[idx].write_input(b"\x1b"); // 关 /status 面板
-                        let base = branch_base(&text, &self.sessions[idx].title);
-                        crate::dbg::log(&format!("branch: parsed id={id} base={base:?}"));
-                        match self.spawn_claude_resume(idx, &id, &base) {
-                            Ok((new_idx, name)) if new_idx != usize::MAX => {
+                        let model = parse_model(&text); // 让 fork 继承源会话当前模型(含 1M)
+                        let title = std::mem::take(name); // 用户定的名 → tab 标题
+                        crate::dbg::log(&format!("branch: parsed id={id} model={model:?} name={title:?}"));
+                        match self.spawn_claude_resume(idx, &id, model.as_deref(), &title) {
+                            Ok(new_idx) if new_idx != usize::MAX => {
                                 let new_id = self.sessions[new_idx].id;
-                                crate::dbg::log(&format!("branch: spawned resume tab idx={new_idx} name={name:?}, enter WaitReady"));
+                                crate::dbg::log(&format!("branch: spawned resume tab idx={new_idx}, enter WaitReady"));
                                 *flow = BranchFlow::WaitReady {
                                     new_id,
-                                    name,
+                                    name: title,
                                     next_probe: now + Duration::from_millis(400),
                                     deadline: now + Duration::from_secs(15), // API 慢时给足加载时间(非阻塞,放宽无代价)
                                 };
@@ -622,12 +641,50 @@ mod tests {
         let (p, a) = resume_invocation(
             &["claude".into(), "--permission-mode".into(), "acceptEdits".into()],
             id,
+            None,
         );
         assert_eq!(p, "claude");
         assert_eq!(a, vec!["--permission-mode", "acceptEdits", "--resume", id]);
-        // 默认 ["claude"]
-        let (p2, a2) = resume_invocation(&["claude".into()], id);
-        assert_eq!((p2.as_str(), a2.as_slice()), ("claude", ["--resume".to_string(), id.to_string()].as_slice()));
+        // 默认 ["claude"] + model → 追加 --model
+        let (p2, a2) = resume_invocation(&["claude".into()], id, Some("claude-opus-4-8[1m]"));
+        assert_eq!(p2, "claude");
+        assert_eq!(a2, vec!["--resume", id, "--model", "claude-opus-4-8[1m]"]);
+        // 配置已含 --model → 不重复追加(显式配置优先)
+        let (_p3, a3) = resume_invocation(
+            &["claude".into(), "--model".into(), "sonnet".into()],
+            id,
+            Some("claude-opus-4-8[1m]"),
+        );
+        assert_eq!(a3, vec!["--model", "sonnet", "--resume", id]);
+        // 连写 --model=x 形式也算"已含",不重复追加
+        let (_p4, a4) = resume_invocation(
+            &["claude".into(), "--model=sonnet".into()],
+            id,
+            Some("claude-opus-4-8[1m]"),
+        );
+        assert_eq!(a4, vec!["--model=sonnet", "--resume", id]);
+    }
+
+    #[test]
+    fn parse_model_from_status() {
+        // 1M 全名 → 原样取
+        assert_eq!(
+            parse_model("Version: 2.1.181\nModel:          claude-opus-4-8[1m]\ncwd: /x\n").as_deref(),
+            Some("claude-opus-4-8[1m]")
+        );
+        // 别名带括号补充 → 去掉括号
+        assert_eq!(
+            parse_model("Model: opus (claude-opus-4-8)\n").as_deref(),
+            Some("opus")
+        );
+        // 无 Model 行 / 占位(以 / 开头)→ None
+        assert!(parse_model("Session ID: x\ncwd: /y\n").is_none());
+        assert!(parse_model("Model: /unknown\n").is_none());
+        // 严格 "Model:" 前缀:"Model has changed: …" 不误命中(否则拼出非法 --model)
+        assert!(parse_model("Model has changed: use opus\n").is_none());
+        // 多个候选时取面板那行(底部);倒序扫,取最后一个 Model: 行
+        let multi = "Model: oldmention\n...\nModel: claude-opus-4-8[1m]\ncwd: /x\n";
+        assert_eq!(parse_model(multi).as_deref(), Some("claude-opus-4-8[1m]"));
     }
 
     #[test]
@@ -691,7 +748,7 @@ mod tests {
         // /bin/echo 不是 claude(进程也秒退)→ is_claude_tab=false → 不进分支流程,降级复制 shell
         let mut m = mgr();
         m.spawn_session("a", "/bin/echo", &[]).unwrap();
-        let flow = m.begin_branch(0);
+        let flow = m.begin_branch(0, "a-fork-2-1".into());
         assert!(flow.is_none());
         assert_eq!(m.sessions.len(), 2); // 降级 clone_session 加了一个 tab
     }
@@ -702,6 +759,7 @@ mod tests {
         let mut m = mgr();
         let mut flow = BranchFlow::Probe {
             src_id: 9_999_999,
+            name: "x".into(),
             baseline: vec![],
             esc_sent: false,
             status_sent: false,
@@ -720,32 +778,12 @@ mod tests {
     }
 
     #[test]
-    fn parse_session_name_and_base() {
-        // 真 /status 行(多空格)→ 取干净值
-        let txt = "Version: 2.1.181\n  Session name:     mtmux主session\n  Session ID: x\n";
-        assert_eq!(parse_session_name(txt).as_deref(), Some("mtmux主session"));
-        // 占位 "/rename to add a name" 解析得到值,但 is_usable_name 判否
-        let ph = "  Session name:     /rename to add a name\n";
-        assert_eq!(parse_session_name(ph).as_deref(), Some("/rename to add a name"));
-        assert!(!is_usable_name("/rename to add a name"));
-        // /branch 自动名(含 <command-message>)判否
-        assert!(!is_usable_name("<command-message>init</command-message> (Branch 3)"));
-        assert!(is_usable_name("mtmux主session"));
-        // branch_base:有可用会话名 → 用它;占位 → 回退 tab 标题
-        assert_eq!(branch_base(txt, "shell1"), "mtmux主session");
-        assert_eq!(branch_base(ph, "shell1"), "shell1");
-        assert_eq!(branch_base("no panel here\n", "shell1"), "shell1");
-        // 超 40 字符截断(按字符)
-        let long = format!("Session name: {}\n", "啊".repeat(60));
-        assert_eq!(branch_base(&long, "fb").chars().count(), 40);
-    }
-
-    #[test]
     fn step_branch_probe_throttles_before_act_at() {
         // act_at 在未来 → 本帧不动作,返回 Pending(节流,确保非阻塞逐帧推进)
         let mut m = mgr();
         let mut flow = BranchFlow::Probe {
             src_id: 1,
+            name: "x".into(),
             baseline: vec![],
             esc_sent: false,
             status_sent: false,

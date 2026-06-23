@@ -180,4 +180,10 @@ impl Session {
     pub fn screen_text(&self) -> String {
         self.parser.screen().contents()
     }
+
+    /// app 是否开启了 bracketed paste(DECSET 2004)。开启则粘贴应包 `\e[200~…\e[201~` 转发,
+    /// claude 才会当成"一次粘贴"完整接收(不逐行提交、不误判为命令)。
+    pub fn bracketed_paste(&self) -> bool {
+        self.parser.screen().bracketed_paste()
+    }
 }

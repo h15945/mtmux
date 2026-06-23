@@ -14,8 +14,8 @@ use anyhow::Result;
 use crossterm::{
     cursor,
     event::{
-        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
-        MouseButton, MouseEventKind,
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
     },
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
@@ -30,7 +30,13 @@ impl Drop for TermGuard {
     fn drop(&mut self) {
         let _ = terminal::disable_raw_mode();
         let mut so = std::io::stdout();
-        let _ = execute!(so, LeaveAlternateScreen, DisableMouseCapture, cursor::Show);
+        let _ = execute!(
+            so,
+            LeaveAlternateScreen,
+            DisableMouseCapture,
+            DisableBracketedPaste,
+            cursor::Show
+        );
     }
 }
 
@@ -111,8 +117,9 @@ fn menu_items_for(mgr: &Manager, tab: usize) -> Vec<MenuAction> {
     v
 }
 
-/// 复制 claude 会话前的确认浮层状态。
-struct ConfirmBranch {
+/// 复制 claude 会话前的"名字输入"浮层状态:预填默认名,用户可改;回车确认 → 新会话+tab 都用这个名。
+struct BranchInput {
+    buf: String, // 正在编辑的新会话/tab 名(预填默认)
     tab: usize,
     busy: bool, // 该 tab 是否正在执行(用于红字提示)
 }
@@ -205,7 +212,13 @@ fn main() -> Result<()> {
     let _guard = TermGuard;
     {
         let mut so = std::io::stdout();
-        execute!(so, EnterAlternateScreen, EnableMouseCapture, cursor::Hide)?;
+        execute!(
+            so,
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            EnableBracketedPaste,
+            cursor::Hide
+        )?;
     }
     let mut out = std::io::BufWriter::new(std::io::stdout());
 
@@ -213,7 +226,7 @@ fn main() -> Result<()> {
     let mut cur_term_rows = rows;
     let mut mode = Mode::Normal;
     let mut menu: Option<Menu> = None;
-    let mut confirm: Option<ConfirmBranch> = None; // 复制 claude 会话确认浮层
+    let mut branch_input: Option<BranchInput> = None; // 复制 claude 会话:名字输入浮层
     let mut notice: Option<String> = None; // 错误/提示浮层(任意键关闭)
     let mut branch: Option<BranchFlow> = None; // 复制 claude 会话:非阻塞分支状态机(后台逐帧推进)
     let mut dirty = true;
@@ -252,19 +265,34 @@ fn main() -> Result<()> {
                 Event::Key(k) if k.kind != KeyEventKind::Release => {
                     if notice.is_some() {
                         notice = None; // 任意键关闭提示浮层
-                    } else if let Some(cb) = confirm.as_ref() {
-                        // 确认浮层:Y/Enter 走分支流程;其它键(N/Esc/…)取消
-                        let tab = cb.tab;
-                        let yes = matches!(k.code, KeyCode::Enter)
-                            || matches!(k.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&'y'));
-                        confirm = None;
-                        if yes {
-                            if branch.is_some() {
-                                notice = Some("已有分支流程进行中,请稍候。".to_string());
-                            } else {
-                                // 启动非阻塞分支流程(后台逐帧推进);非 claude 已在 begin_branch 内降级复制 shell
-                                branch = mgr.begin_branch(tab);
+                    } else if let Some(bi) = branch_input.as_mut() {
+                        // 名字输入浮层:编辑预填名;Enter 用此名启动分支流程,Esc 取消
+                        match k.code {
+                            KeyCode::Enter => {
+                                let (tab, name) = (bi.tab, bi.buf.trim().to_string());
+                                branch_input = None;
+                                if branch.is_some() {
+                                    notice = Some("已有分支流程进行中,请稍候。".to_string());
+                                } else if name.is_empty() {
+                                    notice = Some("名字不能为空,已取消。".to_string());
+                                } else {
+                                    // 启动非阻塞分支流程;非 claude 已在 begin_branch 内降级复制 shell
+                                    branch = mgr.begin_branch(tab, name);
+                                }
                             }
+                            KeyCode::Esc => branch_input = None,
+                            KeyCode::Backspace => {
+                                bi.buf.pop();
+                            }
+                            // 无 Alt/Ctrl 的字符才写进名字(Shift 大写 OK)
+                            KeyCode::Char(c)
+                                if !k
+                                    .modifiers
+                                    .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
+                            {
+                                bi.buf.push(c);
+                            }
+                            _ => {}
                         }
                     } else if let Some(mn) = menu.as_mut() {
                         // 菜单打开:方向键移动、Enter 执行、Esc 关闭
@@ -279,7 +307,11 @@ fn main() -> Result<()> {
                                 match exec_menu(&mut mgr, &mut mode, tab, action) {
                                     MenuResult::Exit => break,
                                     MenuResult::ConfirmBranch(t) => {
-                                        confirm = Some(ConfirmBranch { tab: t, busy: mgr.is_busy(t) });
+                                        branch_input = Some(BranchInput {
+                                            buf: mgr.default_branch_name(t),
+                                            tab: t,
+                                            busy: mgr.is_busy(t),
+                                        });
                                     }
                                     MenuResult::Continue => {}
                                 }
@@ -341,10 +373,14 @@ fn main() -> Result<()> {
                                 let _ = mgr.clone_session(a);
                             }
                             Action::CloneClaude => {
-                                // claude tab → 开确认浮层(确认后走 /status 精确分支);非 claude → 降级复制 shell
+                                // claude tab → 开名字输入浮层(回车后走 /status 精确分支);非 claude → 降级复制 shell
                                 let a = mgr.active;
                                 if mgr.is_claude_tab(a) {
-                                    confirm = Some(ConfirmBranch { tab: a, busy: mgr.is_busy(a) });
+                                    branch_input = Some(BranchInput {
+                                        buf: mgr.default_branch_name(a),
+                                        tab: a,
+                                        busy: mgr.is_busy(a),
+                                    });
                                 } else {
                                     let _ = mgr.clone_session(a);
                                 }
@@ -374,7 +410,7 @@ fn main() -> Result<()> {
                 }
                 Event::Mouse(me)
                     if mouse_capture
-                        && confirm.is_none()
+                        && branch_input.is_none()
                         && notice.is_none()
                         && matches!(mode, Mode::Normal) =>
                 {
@@ -404,7 +440,11 @@ fn main() -> Result<()> {
                                     match exec_menu(&mut mgr, &mut mode, mtab, action) {
                                         MenuResult::Exit => break,
                                         MenuResult::ConfirmBranch(t) => {
-                                            confirm = Some(ConfirmBranch { tab: t, busy: mgr.is_busy(t) });
+                                            branch_input = Some(BranchInput {
+                                                buf: mgr.default_branch_name(t),
+                                                tab: t,
+                                                busy: mgr.is_busy(t),
+                                            });
                                         }
                                         MenuResult::Continue => {}
                                     }
@@ -483,6 +523,24 @@ fn main() -> Result<()> {
                     }
                     dirty = true;
                 }
+                // 粘贴:在普通态(无浮层/重命名)整段转发给当前 session。app 开了 bracketed paste
+                // 就包 \e[200~…\e[201~(claude 才当"一次粘贴"完整接收,不逐行提交、不误判为命令),否则发原文。
+                Event::Paste(text)
+                    if branch_input.is_none() && notice.is_none() && matches!(mode, Mode::Normal) =>
+                {
+                    if let Some(s) = mgr.active_mut() {
+                        if s.bracketed_paste() {
+                            let mut b = Vec::with_capacity(text.len() + 12);
+                            b.extend_from_slice(b"\x1b[200~");
+                            b.extend_from_slice(text.as_bytes());
+                            b.extend_from_slice(b"\x1b[201~");
+                            s.write_input(&b);
+                        } else {
+                            s.write_input(text.as_bytes());
+                        }
+                    }
+                    dirty = true;
+                }
                 Event::Resize(c, r) => {
                     cur_cols = c.max(8);
                     cur_term_rows = r;
@@ -505,20 +563,21 @@ fn main() -> Result<()> {
                 (Some(m), Some(l)) => Some((m.col, m.sel, l.as_slice())),
                 _ => None,
             };
-            // 模态浮层(错误提示优先于确认);同样先物化再借用
+            // 模态浮层(错误提示优先于名字输入);同样先物化再借用
             let modal_lines: Option<Vec<String>> = if let Some(msg) = &notice {
                 Some(vec![msg.clone(), String::new(), "按任意键关闭".to_string()])
-            } else if let Some(cb) = &confirm {
+            } else if let Some(bi) = &branch_input {
                 let mut v = vec![
-                    "分支当前 claude 会话?".to_string(),
-                    "将向该会话发送 /status 探测 session id".to_string(),
-                    "(会清掉未发送草稿、面板会闪一下)".to_string(),
+                    "复制 claude 会话 —— 新会话/Tab 名(可改):".to_string(),
+                    format!("  {}▏", bi.buf), // ▏ 作输入光标
+                    String::new(),
+                    "回车确认会向该会话发 /status 探测当前会话(面板会闪一下)".to_string(),
                 ];
-                if cb.busy {
+                if bi.busy {
                     v.push("⚠ claude 正在执行,打断风险更高".to_string());
                 }
                 v.push(String::new());
-                v.push("[Y/⏎] 确认     [N/Esc] 取消".to_string());
+                v.push("[⏎] 确认     [Esc] 取消".to_string());
                 Some(v)
             } else {
                 None
@@ -566,10 +625,10 @@ fn main() -> Result<()> {
         // ── 回收已断开 session(删过则下帧重绘,刷新 tab 栏/active)──
         if mgr.reap() {
             dirty = true;
-            // reap 会移动索引,菜单/确认浮层持有的 tab 索引会失效 → 关闭它们(用户可重开),
+            // reap 会移动索引,菜单/名字输入浮层持有的 tab 索引会失效 → 关闭它们(用户可重开),
             // 否则确认后可能注入 /status 到错误 tab(分支错会话)
             menu = None;
-            confirm = None;
+            branch_input = None;
             // 重命名中若有 session 被回收,active 可能漂移 → 退出 rename(不再 rename_active,
             // 否则后续 Enter/Esc 会把名字写到漂移后的错误 tab);已输入的部分名保留为现状
             if matches!(mode, Mode::Rename(_, _)) {
